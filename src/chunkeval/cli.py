@@ -10,7 +10,7 @@ Examples:
 What every stage gets from here, so stage code doesn't repeat it:
   1. config validated, secrets checked for this stage (fail in the first second);
   2. the resolved config saved to runs/<run_id>/config.yaml (what this run actually used; not for
-     remove-corpus, which is no part of a run). Refused when a setting that can change a result
+     remove-corpus, which is no part of a run, nor export-ragas, which only reads one). Refused when a setting that can change a result
      differs from what the run recorded before, unless --accept-config (config.save_config);
   3. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
   4. for stages with local LLM roles: `check_ollama` on the stage's own models before, and those
@@ -44,8 +44,8 @@ class Stage:
     help: str
     targets: tuple[str, ...]          # "module:function", called in this order
     options: tuple[str, ...] = ()     # keys of OPTIONS this stage accepts
-    # False for a command that is no part of a run (remove-corpus): it must not overwrite the
-    # config.yaml a finished run recorded.
+    # False for a command that is no part of a run (remove-corpus) or only reads its results
+    # (export-ragas): it must not overwrite the config.yaml a finished run recorded.
     saves_config: bool = True
 
 
@@ -76,6 +76,11 @@ STAGES: dict[str, Stage] = {
                   ("chunkeval.evaluation.ragas_eval:run",), ("corpora", "pilot", "dry_run")),
     "report": Stage("Stage 9: tables with bootstrap CIs, paired diffs, breakdowns",
                     ("chunkeval.analysis:run",)),
+    # Reads a run's answers and writes a file next to its Ragas table: it changes no result, so it leaves
+    # the config.yaml the run recorded alone, also for a finished run that newer code's config differs from.
+    "export-ragas": Stage("Write what `eval` hands Ragas per row (question, retrieved contexts, RAG answer, gold "
+                          "answer) to runs/<run_id>/ragas/inputs.jsonl; asks nothing",
+                          ("chunkeval.evaluation.ragas_eval:export_inputs",), ("corpora",), saves_config=False),
     "remove-corpus": Stage("Remove a corpus for good: everything the stages made from it in the data dir and "
                            "Weaviate (not its PDFs, the configs, runs/ or the shared caches). Lists it; removes "
                            "with --yes", ("chunkeval.corpus.removal:run",), ("corpus", "yes"), saves_config=False),

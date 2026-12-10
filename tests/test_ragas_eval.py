@@ -16,7 +16,7 @@ import numpy as np
 import openai
 import pandas as pd
 import pytest
-from ragas import SingleTurnSample
+from ragas import EvaluationDataset, SingleTurnSample
 from ragas.metrics import (FactualCorrectness, Faithfulness, LLMContextPrecisionWithReference, LLMContextRecall,
                            ResponseRelevancy)
 from ragas.metrics._faithfulness import NLIStatementInput
@@ -26,9 +26,9 @@ from chunkeval.core.config import Secrets
 from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 from chunkeval.evaluation import ragas_eval
 from chunkeval.evaluation.answering import ABSTENTION_PHRASE, GOLD_PASSAGE, Answer
-from chunkeval.evaluation.ragas_eval import (METRICS, PROMPTS, Judge, JudgeLLM, judge_row, judge_settings,
-                                            judged_scores, ragas_cache_path, ragas_sample, rouge_l, sentences,
-                                            token_f1)
+from chunkeval.evaluation.ragas_eval import (INPUT_FIELDS, METRICS, PROMPTS, ROW_KEY, CachedJudge, Judge, JudgeLLM,
+                                            judge_row, judge_rows, judge_settings, judged_scores, ragas_cache_path,
+                                            ragas_sample, rouge_l, sentences, token_f1)
 from chunkeval.qa.filtering import filter_paths
 from chunkeval.qa.generation import QAPair, load_pairs
 from test_answering import REPLICATES, answer, answers  # noqa: F401  (fixtures used below)
@@ -419,6 +419,8 @@ def test_stale_answers_are_refused(evaluated):
     retrieve(cfg)                                                    # retrieved again, not answered again
     with pytest.raises(RuntimeError, match="run `chunkeval answer` first"):
         evaluate(cfg)
+    with pytest.raises(RuntimeError, match="run `chunkeval answer` first"):
+        ragas_eval.export_inputs(cfg, SECRETS, ["papers"])
     assert client.prompts == []
 
 
@@ -443,3 +445,52 @@ def test_answers_shown_another_title_are_refused(evaluated):
     with pytest.raises(RuntimeError, match="document titles .* run `chunkeval answer` first"):
         evaluate(cfg)
     assert client.prompts == []
+
+
+# --- the inputs as a file -------------------------------------------------------------------------
+
+def exported(cfg) -> tuple[list[dict], dict]:
+    ragas_eval.export_inputs(cfg, SECRETS, ["papers"])
+    out = run_dir(cfg, "ragas")
+    return (list(read_jsonl(out / "inputs.jsonl")),
+            json.loads((out / "inputs.provenance.json").read_text(encoding="utf-8")))
+
+
+def test_export_holds_exactly_what_the_judge_was_asked(evaluated):
+    """inputs.jsonl has the table's rows in its order, and its four Ragas fields alone rebuild every judge
+    prompt of the run: a cache-only judge fed from the file finds all of them, and needs every cached call.
+    Ragas loads the file as it is."""
+    cfg, client = evaluated
+    table = evaluate(cfg)
+    rows, provenance = exported(cfg)
+    assert [(r["question_id"], r["corpus"], r["setup"]) for r in rows] == \
+           list(table[ROW_KEY].itertuples(index=False, name=None))
+    assert all(list(r) == list(INPUT_FIELDS) for r in rows)
+    assert provenance["matches_table"] is True and provenance["corpora"]["papers"]["rows"] == len(rows)
+
+    cache = {r["key"]: r for r in read_jsonl(ragas_cache_path(cfg))}
+    judge = CachedJudge(cache, judge_settings(cfg, SECRETS))
+    items = [(SimpleNamespace(question=r["user_input"], answer=r["reference"]),
+              SimpleNamespace(contexts=r["retrieved_contexts"], response=r["response"], error=r["answer_error"],
+                              abstained=r["abstained"])) for r in rows]
+    asyncio.run(judge_rows(judge, items))
+    assert not judge.missing and judge.cached == set(cache)
+    assert [r["response_judged"] for r in rows] == [not a for a in table["abstained"]]
+
+    dataset = EvaluationDataset.from_jsonl(run_dir(cfg, "ragas") / "inputs.jsonl")
+    sample = dataset.samples[0]
+    assert (sample.user_input, sample.retrieved_contexts, sample.response, sample.reference) == \
+           (rows[0]["user_input"], rows[0]["retrieved_contexts"], rows[0]["response"], rows[0]["reference"])
+
+
+def test_export_reports_a_table_scored_on_other_rows(evaluated, caplog):
+    """Before `eval`: the rows it would score, nothing asked. After `eval --pilot`: the table holds fewer
+    rows than the sample, which the log and the provenance say."""
+    cfg, client = evaluated
+    rows, provenance = exported(cfg)
+    assert len(rows) == 3 * 2 and provenance["matches_table"] is None and client.prompts == []
+    evaluate(cfg, pilot=1)
+    with caplog.at_level(logging.WARNING):
+        rows, provenance = exported(cfg)
+    assert len(rows) == 3 * 2 and provenance["matches_table"] is False
+    assert "per_question.parquet holds other rows (2, here 6)" in caplog.text

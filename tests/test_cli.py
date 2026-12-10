@@ -247,6 +247,19 @@ def test_remove_corpus_needs_its_name_and_leaves_the_run_record_alone(config_fil
     assert not (run / "config.yaml").exists() and list((run / "logs").glob("remove-corpus_*.log"))
 
 
+def test_export_ragas_leaves_the_run_record_alone(config_file, calls, tmp_path):
+    """export-ragas only reads a run: it runs under a config the run's record differs from, and neither
+    guards nor rewrites that record."""
+    run = tmp_path / "runs" / yaml.safe_load(config_file.read_text(encoding="utf-8"))["run_id"]
+    run.mkdir(parents=True)
+    (run / "config.yaml").write_text("retrieval:\n  k_max: 10\n", encoding="utf-8")
+    with pytest.raises(SystemExit):                                      # no run record to guard
+        cli.build_parser().parse_args(["export-ragas", "--accept-config"])
+    cli.main(["export-ragas", "--config", str(config_file)])
+    assert [c["target"] for c in calls] == list(cli.STAGES["export-ragas"].targets)
+    assert (run / "config.yaml").read_text(encoding="utf-8") == "retrieval:\n  k_max: 10\n"
+
+
 def test_main_non_llm_stage_never_touches_ollama(config_file, calls, ollama):
     cli.main(["chunk", "--config", str(config_file)])
     assert ollama == []

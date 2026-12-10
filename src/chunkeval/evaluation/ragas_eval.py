@@ -78,6 +78,8 @@ Writes: runs/<run_id>/ragas/per_question.parquet   one row per (question_id, cor
         runs/<run_id>/ragas/cost.json              calls, tokens and USD: this run, and all the table rests on
         data/llm_cache/ragas_cache.jsonl           every judge call (append-only cache, see above)
         runs/<run_id>/ragas_summary.json           means and NaN counts per corpus and setup
+The rows' Ragas inputs (the four fields above, per row) are written by `chunkeval export-ragas`
+(`export_inputs`) to runs/<run_id>/ragas/inputs.jsonl, without the judge.
 """
 from __future__ import annotations
 
@@ -611,6 +613,14 @@ def setups(cfg: Config) -> list[tuple[str | None, bool | None, str]]:
     return [*variants(cfg), (None, None, GOLD_PASSAGE)]
 
 
+def sample_rows(cfg: Config, pairs: list[QAPair], answers: dict[str, dict[str, Answer]],
+                n: int) -> list[tuple[QAPair, Answer]]:
+    """The rows of one corpus that `eval` scores, and `export_inputs` writes: the corpus's Ragas sample of
+    n questions (`ragas_sample`) in every setup, setup by setup. `answers`: `load_corpus_answers`."""
+    sample = ragas_sample(pairs, n, cfg.seed)
+    return [(qa, answers[setup][qa.id]) for _, _, setup in setups(cfg) for qa in sample]
+
+
 def load_corpus_answers(cfg: Config, corpus: str, pairs: list[QAPair]) -> dict[str, dict[str, Answer]]:
     """setup -> question_id -> Answer for a corpus's whole question set `pairs`. Refuses an answer file
     that is missing or was made for other questions, retrieval, top_k, document titles or answer prompt
@@ -798,10 +808,9 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
             left_out.append(f"{corpus} ({e})")
             continue
         n = pilot if pilot and corpus in corpora else cfg.ragas.sample_per_corpus
-        sample = ragas_sample(pairs, n, cfg.seed)
-        items[corpus] = [(qa, answers[setup][qa.id]) for _, _, setup in setups(cfg) for qa in sample]
+        items[corpus] = sample_rows(cfg, pairs, answers, n)
         if corpus in corpora:
-            log.info("%s: %d of %d questions x %d setups = %d rows", corpus, len(sample), len(pairs),
+            log.info("%s: %d of %d questions x %d setups = %d rows", corpus, min(n, len(pairs)), len(pairs),
                      len(setups(cfg)), len(items[corpus]))
     in_scope = [item for c in corpora for item in items.get(c, [])]
 
@@ -888,3 +897,113 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
                      s["abstained"], fmt["context_precision"], fmt["context_recall"], fmt["faithfulness"],
                      fmt["answer_relevancy"], fmt["factual_correctness"], fmt["fc_precision"], fmt["fc_recall"],
                      fmt["rouge_l"], fmt["token_f1"], fmt["answer_similarity"], nans)
+
+
+# --- the inputs as a file (`chunkeval export-ragas`) ---------------------------------------------
+
+# What each field of inputs.jsonl holds; written to inputs.provenance.json, for whoever reads the file.
+INPUT_FIELDS = {
+    "question_id": "the question's id in data/qa/filtered.jsonl; with corpus and setup, the row's key in "
+                   "ragas/per_question.parquet and details.jsonl",
+    "corpus": "papers or reports",
+    "setup": "<method>_<overlap|no_overlap> (method keys: character = fixed-size, sentence, recursive = section), "
+             "or gold_passage: the generator was shown the passage the question was written from",
+    "user_input": "Ragas user_input: the question",
+    "retrieved_contexts": "Ragas retrieved_contexts: the passages the RAG generator read, in rank order (the top_k "
+                          "chunks of the primary embedder, or the gold passage), each 'Document: <title>' then its text",
+    "response": "Ragas response: the RAG answer of this setup ('' when answer_error is set)",
+    "reference": "Ragas reference: the gold answer of the question",
+    "doc_id": "the document the question was written from",
+    "chunk_ids": "the ids of the retrieved chunks, in rank order (empty for gold_passage)",
+    "abstained": "the response is the generator's abstention ('The context does not contain the answer.')",
+    "answer_error": "why the answer is unusable (cut off at max_tokens), else null",
+    "response_judged": "the response metrics were judged: false for an abstention or an answer_error, whose "
+                       "response metrics are set in code (0, faithfulness NaN) or NaN, without the judge",
+}
+# Which fields each metric reads (`judge_row`, as Ragas 0.2.15's own metrics read them).
+INPUT_METRICS = {
+    "context_precision": "user_input, each retrieved_context separately, reference",
+    "context_recall": "user_input, retrieved_contexts joined with newlines, reference",
+    "faithfulness": "user_input, response, retrieved_contexts joined with newlines (if response_judged)",
+    "answer_relevancy": "response, and user_input for the cosine (if response_judged)",
+    "factual_correctness": "response, reference (if response_judged)",
+}
+
+
+def ragas_input(qa: QAPair, a: Answer) -> dict[str, Any]:
+    """One row as Ragas reads it: the four SingleTurnSample fields `judge_row` fills (user_input,
+    retrieved_contexts, response, reference), after the row's key and before what decides how it was
+    scored (INPUT_FIELDS). Ragas ignores the other keys: the file loads with `EvaluationDataset.from_jsonl`."""
+    return {"question_id": qa.id, "corpus": qa.corpus, "setup": a.setup,
+            "user_input": qa.question, "retrieved_contexts": a.contexts, "response": a.response,
+            "reference": qa.answer,
+            "doc_id": qa.doc_id, "chunk_ids": a.chunk_ids, "abstained": a.abstained, "answer_error": a.error,
+            "response_judged": scores_response(a)}
+
+
+def scored_keys(cfg: Config, corpora: list[str]) -> list[tuple[str, str, str]] | None:
+    """(question_id, corpus, setup) of the rows of `corpora` in the table `eval` wrote, in table order;
+    None before `eval` has written one."""
+    import pandas as pd
+    base = run_dir(cfg, "ragas") / "per_question.parquet"
+    path = next((p for p in (base, base.with_suffix(".csv")) if p.exists()), None)   # store.write_table
+    if path is None:
+        return None
+    table = pd.read_parquet(path, columns=ROW_KEY) if path.suffix == ".parquet" else pd.read_csv(path, usecols=ROW_KEY)
+    return [tuple(k) for k in table[table["corpus"].isin(corpora)][ROW_KEY].itertuples(index=False)]
+
+
+def export_inputs(cfg: Config, secrets: Secrets, corpora: list[str]) -> None:
+    """CLI entry (`chunkeval export-ragas`): what `eval` hands Ragas, as a file to read or to give Ragas
+    again. One line per row `eval` scores (each corpus's Ragas sample, ragas.sample_per_corpus questions, in
+    every setup and the gold passage), built by the same code: `load_corpus_answers` (so a stale answer file
+    is refused here too), `sample_rows`, and `ragas_input` with the fields `judge_row` sends. Asks nothing.
+
+    The rows are checked against ragas/per_question.parquet when `eval` has written it: a table scored on
+    other rows (`eval --pilot`, or a sample size changed since) is reported, and recorded in the provenance.
+
+    Reads:  data/qa/filtered.jsonl, runs/<run_id>/answers/, runs/<run_id>/ragas/per_question.parquet
+    Writes: runs/<run_id>/ragas/inputs.jsonl              one line per row, see INPUT_FIELDS
+            runs/<run_id>/ragas/inputs.provenance.json    what it holds, its fields and which metric reads which
+    """
+    questions = load_questions(cfg)
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, dict[str, int]] = {}
+    for corpus in corpora:
+        pairs = questions.get(corpus)
+        if not pairs:
+            log.warning("%s: no questions in %s, nothing to export", corpus, filter_paths(cfg)["filtered"])
+            continue
+        items = sample_rows(cfg, pairs, load_corpus_answers(cfg, corpus, pairs), cfg.ragas.sample_per_corpus)
+        rows += [ragas_input(qa, a) for qa, a in items]
+        counts[corpus] = {"questions": len({qa.id for qa, _ in items}), "rows": len(items),
+                          "abstained": sum(a.abstained for _, a in items),
+                          "answer_errors": sum(a.error is not None for _, a in items)}
+        log.info("%s: %d questions x %d setups = %d rows", corpus, counts[corpus]["questions"], len(setups(cfg)),
+                 len(items))
+    if not rows:
+        log.warning("no corpus has questions: nothing written")
+        return
+
+    scored = scored_keys(cfg, list(counts))
+    keys = [(r["question_id"], r["corpus"], r["setup"]) for r in rows]
+    matches = None if scored is None else sorted(scored) == sorted(keys)
+    if scored is None:
+        log.info("no ragas/per_question.parquet yet: these are the rows `eval` would score")
+    elif matches:
+        log.info("the rows are exactly those of ragas/per_question.parquet")
+    else:
+        log.warning("ragas/per_question.parquet holds other rows (%d, here %d): scored with `eval --pilot`, or "
+                    "before a change to the sample; this file is what `eval` would score now", len(scored), len(keys))
+
+    out = run_dir(cfg, "ragas")
+    write_jsonl(out / "inputs.jsonl", rows)
+    write_json(out / "inputs.provenance.json", {
+        "run_id": cfg.run_id, "rows": len(rows), "corpora": counts,
+        "setups": [setup for _, _, setup in setups(cfg)],
+        "sample": f"ragas.sample_per_corpus {cfg.ragas.sample_per_corpus}, seed {cfg.seed}",
+        "matches_table": matches, "ragas": ragas.__version__, "judge": cfg.llm.judge.model,
+        "load_with": "ragas.EvaluationDataset.from_jsonl(path): Ragas reads user_input, retrieved_contexts, "
+                     "response and reference, and ignores the other fields",
+        "fields": INPUT_FIELDS, "metrics": INPUT_METRICS})
+    log.info("%d rows written to %s", len(rows), out / "inputs.jsonl")

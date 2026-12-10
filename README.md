@@ -50,6 +50,8 @@ be re-run without repeating the earlier ones; it redoes only what is missing or 
 
 `<id>` is `run_id` in the config: bump it for every new experiment. A stage refuses to run under a `run_id` whose recorded config differs in a setting that can change a result, unless you pass `--accept-config` ([the guard](docs/development.md#the-guard-on-a-runs-config)).
 
+To hand someone exactly what Ragas scored, `chunkeval export-ragas` writes each row's question, retrieved contexts, RAG answer and gold answer to `runs/<id>/ragas/inputs.jsonl`, loadable with `ragas.EvaluationDataset.from_jsonl` ([the file](docs/evaluation.md#ragas-evaluation-eval)).
+
 To take a corpus out for good, `chunkeval remove-corpus NAME` lists everything the stages made from it, and `--yes` removes it ([removing a corpus](docs/development.md#removing-a-corpus-for-good)). To leave a corpus out of one run instead, leave it out of that run's config.
 
 ## Running a stage
@@ -66,7 +68,7 @@ uv run chunkeval gen-qa --config configs/other.yaml -v # another config, debug l
 
 **Options:**
 - **On every stage:** `--config` (default `configs/default.yaml`, relative to the repo root) and `-v` for debug logging. A config for another experiment can start with `extends: default.yaml` and hold only what differs ([configs for other experiments](docs/development.md#configs-for-other-experiments)).
-- **`--corpus NAME`** (repeatable; default: every corpus) **and `--limit N`** (the first N documents per corpus, sorted by name, so a smoke test always picks the same ones). For now these exist on `parse`, `index` and `gen-qa`; `audit`, `chunk`, `embed`, `filter-qa`, `retrieve`, `answer` and `eval` have `--corpus` only. `chunk` has no `--limit` because its files hold a whole corpus, so a limited run would replace them. To smoke-test the whole chain on a few documents, run every stage with `--config configs/smoke.yaml`, which uses a data dir, run and collections of its own ([the commands](docs/development.md#configs-for-other-experiments)).
+- **`--corpus NAME`** (repeatable; default: every corpus) **and `--limit N`** (the first N documents per corpus, sorted by name, so a smoke test always picks the same ones). For now these exist on `parse`, `index` and `gen-qa`; `audit`, `chunk`, `embed`, `filter-qa`, `retrieve`, `answer`, `eval` and `export-ragas` have `--corpus` only. `chunk` has no `--limit` because its files hold a whole corpus, so a limited run would replace them. To smoke-test the whole chain on a few documents, run every stage with `--config configs/smoke.yaml`, which uses a data dir, run and collections of its own ([the commands](docs/development.md#configs-for-other-experiments)).
 - **`--pilot N`** and **`--dry-run`** on `eval`: only the first N questions of each corpus's Ragas sample; or only the cost estimate, with no API call (see [Ragas evaluation](docs/evaluation.md#ragas-evaluation-eval)).
 - **`--embedder NAME`** on `embed` (repeatable; default: `embedding.primary`, then `embedding.secondary`) and on `retrieve` (default: `retrieval.embedders`).
 - **`--accept-config`** on every stage except `remove-corpus`: go ahead although the config differs from the one this `run_id` recorded. The old record is kept in `runs/<id>/config_history/`.
