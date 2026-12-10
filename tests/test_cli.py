@@ -2,7 +2,10 @@
 
 Offline: stage functions are replaced by fakes, Ollama calls by stubs.
 """
+import fcntl
 import inspect
+import os
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -10,6 +13,7 @@ import yaml
 
 from chunkeval import cli
 from chunkeval.core.config import Secrets
+from chunkeval.core.lock import StageRunning, stage_lock
 from chunkeval.core.schema import Config
 
 
@@ -265,3 +269,232 @@ def test_export_ragas_leaves_the_run_record_alone(config_file, calls, tmp_path):
 def test_main_non_llm_stage_never_touches_ollama(config_file, calls, ollama):
     cli.main(["chunk", "--config", str(config_file)])
     assert ollama == []
+
+
+# --------------------------------------------------------------------------------------
+# One stage at a time: the lock on <runs_dir>/.lock
+# --------------------------------------------------------------------------------------
+
+def make_config(config_file: Path, name: str, run_id: str | None = None, k_max: int | None = None) -> Path:
+    """A copy of `config_file` named `name`, with its own run_id and retrieval.k_max when given. Its data_dir is
+    in tmp_path too (these stages are fakes, but a test must never point at the real data/)."""
+    raw = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    raw["paths"]["data_dir"] = str(config_file.parent / "data")
+    raw["run_id"] = run_id or raw["run_id"]
+    raw["retrieval"]["k_max"] = k_max or raw["retrieval"]["k_max"]
+    path = config_file.with_name(name)
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def during_a_stage(monkeypatch, ollama):
+    """`during(outer_argv, inside)`: run `outer_argv` through cli.main with fake stage functions, one of which
+    calls `inside()` while it runs, so the lock is held by `outer_argv`'s stage. Returns the (target, run_id) of
+    every stage function called. What `inside` raises is raised again after the outer stage is over: the
+    stage itself would turn it into exit code 1. With the `ollama` stubs, so that a test that fails because
+    the lock let an LLM stage through never reaches the real Ollama (nor unloads a model a real stage uses)."""
+    def during(outer_argv: list[str], inside) -> list[tuple[str, str]]:
+        called: list[tuple[str, str]] = []
+        problem: list[BaseException] = []
+
+        def fake_resolve(target):
+            def fake_run(cfg, secrets, **options):
+                called.append((target, cfg.run_id))
+                if len(called) == 1:
+                    try:
+                        inside()
+                    except BaseException as e:
+                        problem.append(e)
+            return fake_run
+        monkeypatch.setattr(cli, "resolve", fake_resolve)
+        cli.main(outer_argv)
+        if problem:
+            raise problem[0]
+        return called
+    return during
+
+
+def test_a_second_stage_is_refused_while_one_runs(config_file, tmp_path, during_a_stage, caplog):
+    outer = make_config(config_file, "outer.yaml", run_id="outer-v1.0")
+    other = make_config(config_file, "other.yaml", run_id="other-v1.0")
+
+    def inside():
+        with pytest.raises(SystemExit) as e:
+            cli.main(["chunk", "--config", str(other)])
+        assert e.value.code == 1
+
+    called = during_a_stage(["parse", "--config", str(outer)], inside)
+    assert called == [("chunkeval.corpus.parsing:run", "outer-v1.0")]            # chunk's function never ran
+    refusal = [r for r in caplog.records if "can't start stage chunk" in r.getMessage()]
+    assert len(refusal) == 1 and refusal[0].exc_info is None                     # no traceback
+    assert "stage parse of run outer-v1.0 is running" in refusal[0].getMessage()
+    assert not (tmp_path / "runs" / "other-v1.0").exists()                      # no run folder, no log file
+    assert (tmp_path / "runs" / "outer-v1.0" / "config.yaml").exists()
+
+
+REFUSED = [[name, "reports"] if name == "remove-corpus" else [name] for name in cli.STAGES] + [["eval", "--dry-run"]]
+
+
+@pytest.mark.parametrize("argv", REFUSED, ids=[" ".join(a) for a in REFUSED])
+def test_every_command_is_refused_while_a_stage_runs(argv, config_file, tmp_path, during_a_stage, ollama, monkeypatch,
+                                                      caplog):
+    """Also the commands that only read or remove (`report`, `export-ragas`, `remove-corpus`, `eval --dry-run`):
+    each touches files the running stage may be changing."""
+    monkeypatch.setattr(cli.config, "load_secrets", lambda: Secrets(
+        openai_api_key="k", weaviate_api_key="k", ollama_base_url="http://localhost:11434/v1"))
+    outer = make_config(config_file, "outer.yaml", run_id="outer-v1.0")
+    other = make_config(config_file, "other.yaml", run_id="other-v1.0")
+
+    def inside():
+        with pytest.raises(SystemExit) as e:
+            cli.main([*argv, "--config", str(other)])
+        assert e.value.code == 1
+
+    called = during_a_stage(["parse", "--config", str(outer)], inside)
+    assert called == [("chunkeval.corpus.parsing:run", "outer-v1.0")]
+    assert f"can't start stage {argv[0]}: stage parse of run outer-v1.0 is running" in caplog.text
+    assert not (tmp_path / "runs" / "other-v1.0").exists()
+    assert ollama == []                                                          # no preflight, no unload
+
+
+FAILS_ITS_CHECKS = [pytest.param(["gen-qa"], "OLLAMA_BASE_URL", id="missing secret"),
+                    pytest.param(["parse", "--corpus", "books"], "unknown corpus", id="unknown corpus")]
+
+
+@pytest.mark.parametrize("argv, problem", FAILS_ITS_CHECKS)
+def test_a_call_that_fails_its_checks_names_that_problem_also_while_a_stage_runs(
+        argv, problem, config_file, during_a_stage, monkeypatch, caplog):
+    """The lock comes after the checks of the config, the secrets and the options: such a call has nothing to
+    do with the stage that runs, and says what is wrong with it, not "can't start"."""
+    monkeypatch.setattr(cli.config, "load_secrets", lambda: Secrets())          # no key at all: `parse` needs none
+    outer = make_config(config_file, "outer.yaml", run_id="outer-v1.0")
+    other = make_config(config_file, "other.yaml", run_id="other-v1.0")
+
+    def inside():
+        with pytest.raises(SystemExit, match=problem):
+            cli.main([*argv, "--config", str(other)])
+        assert "can't start" not in caplog.text
+
+    during_a_stage(["parse", "--config", str(outer)], inside)
+
+
+@pytest.mark.parametrize("argv, problem", FAILS_ITS_CHECKS)
+def test_a_call_that_fails_its_checks_makes_no_lock_file(argv, problem, config_file, calls, ollama, monkeypatch,
+                                                         tmp_path):
+    monkeypatch.setattr(cli.config, "load_secrets", lambda: Secrets())
+    with pytest.raises(SystemExit, match=problem):
+        cli.main([*argv, "--config", str(make_config(config_file, "first.yaml"))])
+    assert calls == [] and ollama == []
+    assert not (tmp_path / "runs").exists()                                      # not even the folder of the lock
+
+
+def test_a_refused_stage_leaves_the_recorded_config_alone_also_with_accept_config(
+        config_file, tmp_path, during_a_stage, calls):
+    cli.main(["chunk", "--config", str(make_config(config_file, "first.yaml"))])
+    record = tmp_path / "runs" / yaml.safe_load(config_file.read_text(encoding="utf-8"))["run_id"]
+    recorded = (record / "config.yaml").read_bytes()
+    logs = sorted(p.name for p in (record / "logs").iterdir())
+    changed = make_config(config_file, "changed.yaml", k_max=10)
+    outer = make_config(config_file, "outer.yaml", run_id="outer-v1.0")
+
+    def inside():
+        for flags in ([], ["--accept-config"]):
+            with pytest.raises(SystemExit) as e:
+                cli.main(["retrieve", "--config", str(changed), *flags])
+            assert e.value.code == 1
+
+    during_a_stage(["parse", "--config", str(outer)], inside)
+    assert (record / "config.yaml").read_bytes() == recorded
+    assert not (record / "config_history").exists()
+    assert sorted(p.name for p in (record / "logs").iterdir()) == logs           # not even a log file
+
+
+def test_a_refusal_does_not_damage_the_details_of_the_running_stage(config_file, tmp_path, during_a_stage, caplog):
+    outer = make_config(config_file, "outer.yaml", run_id="outer-v1.0")
+    other = make_config(config_file, "other.yaml", run_id="other-v1.0")
+    lock_file = tmp_path / "runs" / ".lock"
+    seen = []
+
+    def inside():
+        before = lock_file.read_bytes()
+        for _ in range(2):
+            caplog.clear()
+            with pytest.raises(SystemExit):
+                cli.main(["chunk", "--config", str(other)])
+            seen.append("stage parse of run outer-v1.0 is running" in caplog.text)
+        assert lock_file.read_bytes() == before and before
+
+    during_a_stage(["parse", "--config", str(outer)], inside)
+    assert seen == [True, True]
+
+
+@pytest.mark.parametrize("ending, code", [("done", None), ("fails", 1), ("ctrl-c", 130)])
+def test_the_lock_is_free_after_a_stage_however_it_ends(ending, code, config_file, calls, monkeypatch, tmp_path):
+    recording = cli.resolve                                                      # the fake of `calls`
+
+    def ends(cfg, secrets, **options):
+        raise {"fails": RuntimeError("boom"), "ctrl-c": KeyboardInterrupt()}[ending]
+    if code:
+        monkeypatch.setattr(cli, "resolve", lambda target: ends)
+    with pytest.raises(SystemExit) if code else nullcontext() as e:
+        cli.main(["parse", "--config", str(make_config(config_file, "first.yaml"))])
+    assert code is None or e.value.code == code
+    assert (tmp_path / "runs" / ".lock").read_bytes() == b""
+
+    monkeypatch.setattr(cli, "resolve", recording)
+    cli.main(["chunk", "--config", str(make_config(config_file, "other.yaml", run_id="other-v1.0"))])
+    assert calls[-1]["target"] == "chunkeval.corpus.chunking:run"               # the next stage ran
+
+
+def test_the_lock_is_free_after_the_config_guard_refuses(config_file, calls, tmp_path):
+    first = make_config(config_file, "first.yaml")
+    cli.main(["chunk", "--config", str(first)])
+    with pytest.raises(SystemExit) as e:
+        cli.main(["retrieve", "--config", str(make_config(config_file, "changed.yaml", k_max=10))])
+    assert e.value.code == 1 and len(calls) == 1                                 # refused by the guard, not the lock
+    assert (tmp_path / "runs" / ".lock").read_bytes() == b""
+    cli.main(["embed", "--config", str(first)])
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_lock_is_still_held_while_the_models_are_unloaded(fails, config_file, calls, ollama, monkeypatch, tmp_path):
+    """The GPU is free only after the unload, so a next stage must not start before it."""
+    from chunkeval.core import llm
+    first = make_config(config_file, "first.yaml")
+    cfg = cli.config.load_config(first)
+    during_unload = []
+
+    def unload(url, model):
+        try:
+            with stage_lock(cfg, "other"):
+                during_unload.append("free")
+        except StageRunning:
+            during_unload.append("held")
+    monkeypatch.setattr(llm, "unload_ollama_model", unload)
+    if fails:
+        def broken(cfg, secrets, **options):
+            raise RuntimeError("generation crashed")
+        monkeypatch.setattr(cli, "resolve", lambda target: broken)
+    with pytest.raises(SystemExit) if fails else nullcontext():
+        cli.main(["gen-qa", "--config", str(first)])
+    assert during_unload == ["held"]
+    assert (tmp_path / "runs" / ".lock").read_bytes() == b""
+
+
+def test_a_held_lock_with_unreadable_details_is_a_clean_refusal_from_main(config_file, calls, caplog, tmp_path):
+    lock_file = tmp_path / "runs" / ".lock"
+    lock_file.parent.mkdir()
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(fd, b'{"stage": "gen-')                                          # half written
+        with pytest.raises(SystemExit) as e:
+            cli.main(["parse", "--config", str(make_config(config_file, "first.yaml"))])
+    finally:
+        os.close(fd)
+    assert e.value.code == 1 and calls == []
+    assert "can't start stage parse: another stage is running" in caplog.text
+    assert all(r.exc_info is None for r in caplog.records)
+    assert lock_file.read_bytes() == b'{"stage": "gen-'

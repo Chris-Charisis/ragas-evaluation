@@ -9,13 +9,16 @@ Examples:
 
 What every stage gets from here, so stage code doesn't repeat it:
   1. config validated, secrets checked for this stage (fail in the first second);
-  2. the resolved config saved to runs/<run_id>/config.yaml (what this run actually used; not for
+  2. the lock on <runs_dir>/.lock (core/lock.py), so only one stage runs at a time: a second one is
+     refused at once, with the name of the one that runs, before it writes anything. Held until the
+     stage and the unloading of its models are over, for every command;
+  3. the resolved config saved to runs/<run_id>/config.yaml (what this run actually used; not for
      remove-corpus, which is no part of a run, nor export-ragas, which only reads one). Refused when a setting that can change a result
      differs from what the run recorded before, unless --accept-config (config.save_config);
-  3. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
-  4. for stages with local LLM roles: `check_ollama` on the stage's own models before, and those
+  4. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
+  5. for stages with local LLM roles: `check_ollama` on the stage's own models before, and those
      models unloaded after (even when the stage fails), so the GPU is free for the next stage;
-  5. the stage's `run(cfg, secrets, **options)`, timed.
+  6. the stage's `run(cfg, secrets, **options)`, timed.
 
 Adding a stage option: register it in OPTIONS, list it in the stage's `options`, and add the
 keyword argument (same name) to that stage's `run`. tests/test_cli.py checks that they match.
@@ -33,6 +36,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from chunkeval.core import config
+from chunkeval.core.lock import StageRunning, stage_lock
 from chunkeval.core.schema import Config
 from chunkeval.core.store import run_dir
 
@@ -228,7 +232,21 @@ def main(argv: list[str] | None = None) -> None:
     options = stage_options(stage, args, cfg)
     functions = [resolve(target) for target in stage.targets]
 
-    # 2.–3. Keep a log file, and record what this run used: refused, before any work, when that
+    # 2. One stage at a time, from here until the stage and the unloading of its models are over.
+    # A refusal goes to the console only: nothing has been written yet, and it must stay so (it
+    # would leave a run folder, a log file or, with --accept-config, a changed record behind).
+    try:
+        with stage_lock(cfg, args.command):
+            run_stage(args, stage, cfg, secrets, options, functions)
+    except StageRunning as e:
+        log.error("%s", e)
+        raise SystemExit(1) from None
+
+
+def run_stage(args: argparse.Namespace, stage: Stage, cfg: Config, secrets: config.Secrets,
+              options: dict[str, Any], functions: list[Callable[..., None]]) -> None:
+    """Steps 3.–6.: what `main` does for a stage once it holds the lock."""
+    # 3.–4. Keep a log file, and record what this run used: refused, before any work, when that
     # would change what the run recorded before (the refusal is in the log too).
     file_handler = add_log_file(cfg, args.command)
     try:
@@ -241,7 +259,7 @@ def main(argv: list[str] | None = None) -> None:
     log.info("stage %s | run_id %s | options %s | config saved to %s",
              args.command, cfg.run_id, options, saved)
 
-    # 4.–5. Preflight, run, always free the GPU.
+    # 5.–6. Preflight, run, always free the GPU.
     models = ollama_models(args.command, cfg)
     start = time.monotonic()
     try:
