@@ -1,0 +1,40 @@
+# chunkeval
+
+A pipeline that compares chunking methods for retrieval: PDFs are parsed, chunked, embedded and indexed, questions are generated, and the answers are scored. One CLI command per stage (`src/chunkeval/cli.py`).
+
+Read [docs/development.md](docs/development.md) before changing code: package layout, import rules, how to add a stage option, and what the tests cover. The UI being built is described in [docs/ui-addition-plan.md](docs/ui-addition-plan.md).
+
+## The finished study must stay valid
+
+The run `full_data-v1.0` took about 7 hours and paid API calls, and it is the project's result. Its saved files are reused only while these stay the same:
+
+- **The prompt files** `prompts/*.md`. Any edit makes the results stale, even a blank line.
+- **The cache keys** of answers and judge calls, and **the provenance records** each stage writes next to its output. Don't change their fields, names or order.
+- **The files** in `data/` and `runs/`. Never write there by hand or from a test.
+
+If a task seems to need a change to one of these, stop and say so.
+
+## Money and shared machines
+
+- **Never make a paid call without the user's OK for that run.** `chunkeval eval` is the only paid stage; `.env` holds a working key that it loads by itself.
+- **Don't start pipeline stages** unless the task says to, and then only with `--config configs/smoke.yaml`. A stage on the default config writes into the finished run, and there is one GPU.
+
+## Tests
+
+```bash
+uv run pytest -m "not ollama and not openai and not gpu and not weaviate"    # offline, about 45 s: after every change
+```
+
+- **A test must never touch the real `data/` or `runs/`.** Use `tmp_path`. The shared `cfg` fixture in `tests/conftest.py`, and `config_file` in `tests/test_cli.py`, redirect `runs_dir` but not `data_dir`, so set `data_dir` as well.
+- The tests marked `ollama`, `openai`, `gpu` and `weaviate` need local services. Run them only when asked.
+
+## Git
+
+- **Commit only when the user asks.** One short lowercase line, past tense, no body and no co-author trailer: `fixed X, added Y`.
+- **Add files by name, never `git add -A` or `git add .`:** the user sometimes keeps files of their own in the repo root, untracked on purpose.
+
+## Writing
+
+- **Docs:** `README.md` stays a short front page. Details go into `docs/`, one file per pipeline phase.
+- **Helper code** goes into `src/chunkeval/` as a stage or module, never into a `scripts/` folder.
+- **Chunking methods** are called fixed-size, sentence and section in prose and in the UI. The keys `character` and `recursive` stay in the config, code and data.

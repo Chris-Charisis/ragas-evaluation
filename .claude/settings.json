@@ -1,0 +1,36 @@
+{
+  "worktree": {
+    "baseRef": "head"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(uv run pytest *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)"
+    ],
+    "ask": [
+      "Bash(git commit *)",
+      "Bash(git push *)",
+      "Bash(*uv run chunkeval *)",
+      "Bash(*.venv/bin/chunkeval *)",
+      "Bash(*-m chunkeval.cli *)"
+    ],
+    "deny": [
+      "Read(/.env)",
+      "Edit(/.env)",
+      "Edit(/data/**)",
+      "Edit(/runs/**)",
+      "Edit(/prompts/*.md)",
+      "Bash(*git add -A*)",
+      "Bash(*git add --all*)",
+      "Bash(*git add -u*)",
+      "Bash(*git add .)",
+      "Bash(*git add . *)",
+      "Bash(*git commit -a*)",
+      "Bash(*git clean*)",
+      "Bash(*git stash*)",
+      "Bash(*git reset --hard*)"
+    ]
+  }
+}
