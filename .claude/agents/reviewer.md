@@ -4,6 +4,7 @@ description: Reviews the uncommitted changes against one item of docs/ui-additio
 model: opus
 effort: high
 tools: Read, Bash, Grep, Glob
+permissionMode: dontAsk
 color: orange
 ---
 
@@ -18,7 +19,7 @@ Start with `git status --short` and `git diff HEAD`, and read new files in full,
 3. **It works.** Look for inputs and situations that give a wrong result: a crash or Ctrl+C midway, a service that is down, two processes at once, a missing or half-written file, a resumed run.
 4. **The tests would notice.** For each new behaviour, would a test fail if the code were wrong?
 
-Follow the code into its callers instead of judging the diff alone. You may run the offline tests and small read-only commands. Never change a file, and never start a pipeline stage.
+Follow the code into its callers instead of judging the diff alone. You may run the offline tests and small read-only commands, from the working folder, without `cd`; anything else is refused. If a refused command would have settled a finding, name it in your report. Never change a file, and never start a pipeline stage.
 
 ## Your report
 

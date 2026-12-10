@@ -19,7 +19,8 @@ You plan, check and decide. The coder writes the code.
 - Run `git status --short`. If there are uncommitted changes to tracked files, ask the user what to do with them: the review must see this item's changes only.
 - Check that the items this one depends on are done.
 - Decide what the plan leaves open. Ask the user only about what they would notice or what is hard to change later; decide the rest, and say so in the summary.
-- If the item is too big for one brief, split it and go through steps 2 to 5 for each part.
+- If the item is too big for one brief, split it and take one part at a time through steps 2 to 6. Start the next part only once the user has committed the last one: the review covers everything uncommitted, so it would see both.
+- If this chat isn't in Manual mode, say so before starting an agent. In any other mode the agents' own permission modes are ignored, and in plan mode the coder can't edit.
 
 Before item 1.2, make the shared test fixtures (`cfg` in `tests/conftest.py`, `config_file` in `tests/test_cli.py`) redirect `data_dir` too. Otherwise its tests would check, and write to, the real `data/`.
 
@@ -36,10 +37,16 @@ Start one `coder`, in this working folder. Its brief must stand alone, because i
 When it reports, don't rely on the report. Run the offline tests yourself, look at `git diff`, and check that the finished study is untouched:
 
 ```bash
-grep -vE '  (data/(smoke|llm_cache)|runs/smoke)/' ~/ragas-backup-2026-12-10/SHA256SUMS | sha256sum -c --quiet && echo unchanged
+B=~/ragas-backup-2026-12-10 C=data/llm_cache
+grep -vE '  (data/(smoke|llm_cache)|runs/smoke)/' $B/SHA256SUMS | sha256sum -c --quiet \
+  && cmp -n $(stat -c %s $B/$C/answer_cache.jsonl) $B/$C/answer_cache.jsonl $C/answer_cache.jsonl \
+  && cmp -n $(stat -c %s $B/$C/ragas_cache.jsonl) $B/$C/ragas_cache.jsonl $C/ragas_cache.jsonl \
+  && echo unchanged
 ```
 
-If that shows a changed or missing file, stop and tell the user. Restore nothing without their OK. If the tests fail, send the output back to the coder before any review.
+The two `cmp` lines check the saved answers and the paid judge calls. Their files may have grown, since smoke runs add to them, but what was there must be the same.
+
+If it doesn't end with `unchanged`, stop and tell the user. Restore nothing without their OK. If the tests fail, send the output back to the coder before any review. If `tests/test_finished_study.py` fails, the code must change, never the values in that test.
 
 ## 3. Start the reviewer
 
@@ -69,4 +76,14 @@ Then stop. Commit only once they say so, adding the files by name. Never start t
 
 ## Several coders
 
-Use one at a time by default. Two are fine only when their items share no file, for example the Run and Results screens once the app's shell exists. Then start each with `isolation: "worktree"`, after everything so far is committed, and bring their work in one at a time, running the tests after each. A worktree has no `data/`, `runs/` or `.env`.
+Use one at a time by default. Two are fine only when their items share no file, for example the Run and Results screens once the app's shell exists.
+
+1. **Start:** once everything so far is committed, start each with `isolation: "worktree"`. A worktree starts from the last commit, without `data/`, `runs/`, `.env` or `.venv`, so its first test run is slow.
+2. **Bring one coder's work here.** Coders don't commit, so there is no branch to merge: use a patch. `$W` is the coder's worktree, `$P` a file in the scratchpad:
+
+   ```bash
+   git -C $W add -N <its new files, by name>    # so that the diff includes them
+   git -C $W diff --binary HEAD > $P && git apply $P
+   ```
+3. **Check it here,** from the checks of step 2 to step 6. If the coder fixes something after the review, take the old patch out with `git apply -R $P`, then make and apply a new one.
+4. **Once the user has committed it,** bring the next coder's work here.

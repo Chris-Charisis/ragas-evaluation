@@ -24,8 +24,10 @@ def config_file(tmp_path, raw_config) -> Path:
 
 @pytest.fixture
 def calls(monkeypatch):
-    """Replace every stage function with a fake that records its arguments."""
+    """Replace every stage function with a fake that records its arguments. With a made-up Weaviate key,
+    so that `retrieve` gets past the check for secrets without a .env (a fresh clone or worktree)."""
     recorded: list[dict] = []
+    monkeypatch.setenv("WEAVIATE_API_KEY", "key")
 
     def fake_resolve(target):
         def fake_run(cfg, secrets, **options):

@@ -140,7 +140,7 @@ The first stage re-run on `full_data-v1.0` will be refused on two settings that 
 ## How to check it
 
 1. **Nothing broke:** the offline tests pass after each phase.
-2. **The finished study is untouched:** checksums of `data/` and `runs/full_data-v1.0/` are the same before and after, and a test on recorded keys shows that its answer and judge cache keys didn't change.
+2. **The finished study is untouched:** checksums of `data/` and `runs/full_data-v1.0/` are the same before and after, and [tests/test_finished_study.py](../tests/test_finished_study.py) shows that its answer and judge cache keys didn't change.
 3. **The protection works** (offline tests): a new `run_id` with 512-token chunks on `data/` is refused; a second stage is refused while one runs; a killed stage shows as stopped, not running.
 4. **End to end, free:** in the UI, run `configs/smoke.yaml` up to the cost estimate. Stop `answer` midway, run it again, and check that it continues where it stopped.
 5. **The screens:** Streamlit's `AppTest`, plus a look at each one in the browser.

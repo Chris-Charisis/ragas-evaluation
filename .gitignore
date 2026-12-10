@@ -11,5 +11,7 @@ __pycache__/
 data/
 runs/
 *.pkl
+# Copies of the repo that Claude Code makes for parallel coders
+.claude/worktrees/
 # Added by ggshield
 .cache_ggshield

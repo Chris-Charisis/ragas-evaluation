@@ -14,7 +14,10 @@
       "Bash(git push *)",
       "Bash(*uv run chunkeval *)",
       "Bash(*.venv/bin/chunkeval *)",
-      "Bash(*-m chunkeval.cli *)"
+      "Bash(*-m chunkeval.cli *)",
+      "Bash(rm *)",
+      "Bash(mv *)",
+      "Bash(cp *)"
     ],
     "deny": [
       "Read(/.env)",
