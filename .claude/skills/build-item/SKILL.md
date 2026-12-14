@@ -15,14 +15,13 @@ You plan, check and decide. The coder writes the code.
 
 ## 1. Prepare
 
-- Read the plan: the item, the section "What the pipeline lacks today" and "How to check it". Read the code the item touches.
+- Read the plan: the item, the section "What the pipeline lacks today" and "How to check it".
+- Read only the code the decisions need. Search first, to find where the item lands. Read in full only the files where the design is decided, usually one or two; elsewhere, read only the functions that change. Leave the tests, `docs/testing.md` and the docs to update to the coder: name them in the brief, and it reads them itself.
 - Run `git status --short`. If there are uncommitted changes to tracked files, ask the user what to do with them: the review must see this item's changes only.
 - Check that the items this one depends on are done.
 - Decide what the plan leaves open. Ask the user only about what they would notice or what is hard to change later; decide the rest, and say so in the summary.
 - If the item is too big for one brief, split it and take one part at a time through steps 2 to 6. Start the next part only once the user has committed the last one: the review covers everything uncommitted, so it would see both.
 - If this chat isn't in Manual mode, say so before starting an agent. In any other mode the agents' own permission modes are ignored, and in plan mode the coder can't edit.
-
-Before item 1.2, make the shared test fixtures (`cfg` in `tests/conftest.py`, `config_file` in `tests/test_cli.py`) redirect `data_dir` too. Otherwise its tests would check, and write to, the real `data/`.
 
 ## 2. Start the coder
 

@@ -99,7 +99,8 @@ Every stage logs to the console and to `runs/<id>/logs/`, saves the config it us
 | [docs/qa.md](docs/qa.md) | Q-A generation and filtering, hand labelling |
 | [docs/evaluation.md](docs/evaluation.md) | Retrieval and span metrics, RAG answers, Ragas evaluation and its cost guard |
 | [docs/report.md](docs/report.md) | The report: statistics, the ranking rule, what it shows |
-| [docs/development.md](docs/development.md) | Package layout, conventions, the CLI, configs for other experiments, testing, dependencies |
+| [docs/development.md](docs/development.md) | Package layout, conventions, the CLI, configs for other experiments, dependencies |
+| [docs/testing.md](docs/testing.md) | Running the tests, what each test file covers, writing new ones |
 | [docs/future-work.md](docs/future-work.md) | Extensions considered and left out for now |
 
 Each stage's doc says what it does, what it writes, the decisions behind its settings, and what was found on the dev docs and on the full corpus.

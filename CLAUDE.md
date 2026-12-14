@@ -2,7 +2,7 @@
 
 A pipeline that compares chunking methods for retrieval: PDFs are parsed, chunked, embedded and indexed, questions are generated, and the answers are scored. One CLI command per stage (`src/chunkeval/cli.py`).
 
-Read [docs/development.md](docs/development.md) before changing code: package layout, import rules, how to add a stage option, and what the tests cover. The UI being built is described in [docs/ui-addition-plan.md](docs/ui-addition-plan.md).
+Read [docs/development.md](docs/development.md) before changing code: package layout, import rules and how to add a stage option. Read [docs/testing.md](docs/testing.md) before writing or changing tests: what each test file covers and how to write new ones. The UI being built is described in [docs/ui-addition-plan.md](docs/ui-addition-plan.md).
 
 ## The finished study must stay valid
 
