@@ -24,6 +24,9 @@ uv run chunkeval parse --corpus papers --limit 2    # smoke test
 uv run chunkeval parse                              # every corpus; only new or changed PDFs are parsed
 ```
 
+On a `data/` parsed before [the guard](development.md#the-guard-on-the-data-folder), today's included, both are
+refused once until `--accept-config`. Pass it only with the config that built the data.
+
 **What it does** (`corpus/parsing.py`), per PDF, with Docling:
 1. Converts the PDF and keeps the body items in reading order (`parsing.include_labels`); page
    headers, footers and page numbers never reach the text.
@@ -46,9 +49,13 @@ out of the config), and the documents with Q-A records (`raw.provenance.json`). 
 `<doc_id>:<unit_id>`, without the corpus, so a shared id would make `gen-qa` skip the new document's
 units as done and the report merge two corpora's questions.
 
-**What it writes:** `data/parsed/<corpus>/<doc_id>.json` (doc_id = the file name without `.pdf`) and
+**What it writes:** `data/parsed/<corpus>/<doc_id>.json` (doc_id = the file name without `.pdf`),
 `data/parsed/<corpus>/_failures.jsonl` (the PDFs that failed in the last run, with the error; one
-failure doesn't stop the corpus).
+failure doesn't stop the corpus) and `data/parsed/<corpus>/_settings.yaml`, the config that built the
+folder, written before anything in it changes. The parsed documents are shared by every `run_id` with this
+data dir, so `parse` under other settings than that record (`parsing`, except `skip_section_titles` and
+another corpus's body rule, and the corpus's PDF folder), or with documents and no record, is refused until
+`--accept-config` ([the guard](development.md#the-guard-on-the-data-folder)).
 
 **Cache.** A JSON is reused while the PDF's MD5, `PARSER_VERSION`, the Docling version, the parsing
 settings and its title override are unchanged; otherwise the PDF is parsed again. So changing an OCR
@@ -112,6 +119,9 @@ The garbled-text check needs the English word lists in `/usr/share/dict` (`sudo 
 uv run chunkeval chunk           # every corpus, all 6 variants (~1 min)
 ```
 
+On a `data/` chunked before [the guard](development.md#the-guard-on-the-data-folder), today's included, it is
+refused once until `--accept-config`. Pass it only with the config that built the data.
+
 **What it does** (`corpus/chunking/`). Every document is cut by 3 methods, each with and without
 overlap (`chunking.methods`, `chunking.overlap`), to `chunking.target_tokens` (256) with a cap of
 `max_tokens` (512):
@@ -132,8 +142,11 @@ one whole sentence for the other two. Sizes are measured in bge-m3 tokens, with 
 to the same Hub commit as the bge-m3 embedder (`chunking.size_tokenizer_revision`; the config refuses
 two different pins). Every chunk satisfies `text == doc.text[start:end]`.
 
-**What it writes:** `data/chunks/<corpus>/<method>_<overlap|no_overlap>.jsonl` and
-`data/chunks/<corpus>/_size_stats.json` (size distribution per variant, for the report).
+**What it writes:** `data/chunks/<corpus>/<method>_<overlap|no_overlap>.jsonl`,
+`data/chunks/<corpus>/_size_stats.json` (size distribution per variant, for the report) and
+`data/chunks/<corpus>/_settings.yaml`, the config that built them. `chunk` under other `chunking` settings
+than that record, or with chunk files and no record, is refused until `--accept-config`: the chunks are
+shared by every `run_id` with this data dir ([the guard](development.md#the-guard-on-the-data-folder)).
 
 ### The dev docs' checks on the full corpus (2026-10-20)
 
@@ -160,7 +173,9 @@ GPU (identical top-5 neighbours to fp32 on the dev chunks, at half the memory):
 (the vectors, in chunk-file order) and a `.json` with the chunk ids and the settings that made them.
 
 **Cache.** A re-run embeds only the chunk files whose content changed (content hashes, not file
-times), or all of a model's files after its `revision` changes. Before loading each model the stage
+times), or all of a model's files after its `revision` changes; that last one, and any other change to
+the settings in a `.json`, is refused until `--accept-config`, because the vectors are shared by every
+`run_id` with this data dir ([the guard](development.md#the-guard-on-the-data-folder)). Before loading each model the stage
 asks Ollama what is loaded, and stops with the `ollama stop` command to run if a model holds the GPU;
 it never unloads one itself.
 

@@ -25,6 +25,11 @@ corpora's lines of filtered.jsonl and rejected.jsonl over as they are: what a fu
 them. What decided each corpus's lines is recorded in filtered.provenance.json (`filter_settings`),
 and the report warns when the corpora of a run were filtered differently.
 
+That record is also what the CLI's guard compares (`data_changes`): the question set is shared by every run_id
+with this data dir, so a corpus with lines is filtered again under other settings, or with none recorded,
+only with --accept-config (core/data_record.py). A provenance file that can't be read stops the stage before
+anything is written, for every corpus and also with --accept-config.
+
 Reads:  data/qa/raw.jsonl (+ raw.provenance.json), data/parsed/<corpus>/<doc_id>.json
 Writes: data/qa/filtered.jsonl   the QAPairs that passed, the critic's scores in meta["filter"]
         data/qa/rejected.jsonl   every other QAPair, meta["filter"]: stage, reasons, scores
@@ -49,8 +54,11 @@ from string import Template
 from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
+import requests
 
+from chunkeval.core import config
 from chunkeval.core.config import Secrets
+from chunkeval.core.data_record import CheckFailed, DataChange
 from chunkeval.core.llm import ChatLLM, LLMOutputError, LLMResult, ollama_model_digest, unload_ollama_model
 from chunkeval.core.prompts import load_sections
 from chunkeval.core.schema import REPO_ROOT, Config
@@ -520,6 +528,16 @@ def filter_settings(cfg: Config, critic: dict[str, Any]) -> dict[str, Any]:
             "dedup_cosine_threshold": cfg.qa.dedup_cosine_threshold}
 
 
+def critic_settings(cfg: Config, base_url: str | None) -> dict[str, Any]:
+    """The critic as `critic_key` and the provenance hold it: its config entry, the seed, CRITIC_VERSION and,
+    on Ollama, the digest of the pulled model (None on OpenAI, where the dated model name is the pin). Asks
+    the server at `base_url` for the digest: `requests.RequestException` when it can't be reached,
+    RuntimeError when the model isn't pulled."""
+    role = cfg.llm.qa_critic
+    return {**role.model_dump(), "seed": cfg.seed, "version": CRITIC_VERSION,
+            "digest": ollama_model_digest(base_url, role.model) if role.provider == "ollama" else None}
+
+
 def read_filter_provenance(cfg: Config) -> dict[str, dict[str, Any]]:
     """The filter settings by corpus (`filter_settings`); a corpus filtered before they were recorded
     (2026-10-28) is missing."""
@@ -589,6 +607,57 @@ def _preference(qa: QAPair) -> tuple[bool, int, tuple[str, str, int]]:
     return qa.kind != "two_span", -sum(critic[name]["score"] for name in CRITERIA if name in critic), _doc_order(qa)
 
 
+def data_changes(cfg: Config, secrets: Secrets, corpora: list[str]) -> list[DataChange]:
+    """The CLI's guard on the data folder (`cli.Stage.data_guard`, same arguments as `run`): for each selected
+    corpus with a line in filtered.jsonl or rejected.jsonl, the settings recorded in filtered.provenance.json
+    (`filter_settings`) against the current ones, or that nothing is recorded (the question set of a study made
+    before the record). A corpus without lines, or outside `corpora`, is not checked. Writes nothing.
+
+    The current settings hold the critic's Ollama digest, which `run` asks for too (`critic_settings`); it is
+    asked only when a corpus has a record to compare with. If Ollama can't be reached the check can't be made
+    and the stage must not go on unchecked: `CheckFailed`.
+
+    A filtered.provenance.json that can't be read is a `CheckFailed` too, for any `corpora` and also when
+    accepted: `run` reads it after it has replaced filtered.jsonl and rejected.jsonl, and would stop there,
+    before it records anything. It must not treat the file as empty either, which would drop the recorded
+    settings of the corpora it carries over."""
+    paths = filter_paths(cfg)
+    try:
+        recorded = read_filter_provenance(cfg)
+        if not isinstance(recorded, dict):
+            raise TypeError("settings_by_corpus is not a mapping")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise CheckFailed(f"{config.shown_path(paths['provenance'])} can't be read ({type(e).__name__}: {e}), and `run` "
+                          f"would stop on it after replacing the question set, also with --accept-config. Nothing "
+                          f"was changed. Fix the file, or remove it: the corpora with lines are then refused once as "
+                          f"having nothing recorded, and one --accept-config records them") from e
+    with_lines = {r["corpus"] for name in ("filtered", "rejected") if paths[name].exists()
+                  for r in read_jsonl(paths[name])}
+    selected = [corpus for corpus in corpora if corpus in with_lines]
+    changes, current = [], None
+    for corpus in selected:
+        where = f"{config.shown_path(paths['filtered'].parent)}, corpus {corpus}"
+        if not isinstance(recorded.get(corpus), dict):
+            changes.append(DataChange(where, problem="nothing recorded how its output was built"))
+            continue
+        if current is None:
+            try:
+                critic = critic_settings(cfg, secrets.ollama_base_url)
+            except requests.RequestException as e:
+                raise CheckFailed(f"can't compare the critic with the one that filtered {', '.join(selected)}: Ollama at "
+                                  f"{secrets.ollama_base_url} can't be reached ({type(e).__name__}), and its digest of "
+                                  f"{cfg.llm.qa_critic.model} is part of the settings. Start it and run again; "
+                                  f"nothing was changed") from e
+            except RuntimeError as e:
+                raise CheckFailed(f"can't compare the critic with the one that filtered {', '.join(selected)}: {e}. "
+                                  f"Nothing was changed") from e
+            current = json.loads(json.dumps(filter_settings(cfg, critic)))
+        lines = config.changed_lines(recorded[corpus], current)
+        if lines:
+            changes.append(DataChange(where, tuple(lines)))
+    return changes
+
+
 def run(cfg: Config, secrets: Secrets, corpora: list[str]) -> None:
     """CLI entry (`chunkeval filter-qa`): the pairs of `corpora` in raw.jsonl → checks → critic →
     decide → dedup → filtered.jsonl + rejected.jsonl, both in document order. Every other corpus's
@@ -631,8 +700,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str]) -> None:
 
     # 2. The critic.
     llm = ChatLLM("qa_critic", cfg, secrets)
-    critic = {**cfg.llm.qa_critic.model_dump(), "seed": cfg.seed, "version": CRITIC_VERSION,
-              "digest": ollama_model_digest(llm.base_url, llm.model) if llm.provider == "ollama" else None}
+    critic = critic_settings(cfg, llm.base_url)
     cache = {r["key"]: r for r in read_jsonl(paths["critic"])} if paths["critic"].exists() else {}
     records, api_errors = critic_scores(candidates, docs, llm, critic, cache,
                                         on_record=lambda record: append_jsonl(paths["critic"], record),

@@ -17,6 +17,7 @@ Typical use, at the start of every stage (see cli.py):
     secrets = load_secrets()                    # keys from .env, masked when printed
     require_secrets(args.command, cfg, secrets) # stop now if this stage lacks a key
     save_config(cfg)                            # record what this run used; refused if it changed
+                                                # (the CLI: check_config, then write_config, see cli.py)
 
 Access settings with attributes, not dict keys: `cfg.embedding.primary`, `cfg.llm.judge.model`.
 
@@ -31,7 +32,7 @@ import logging
 from pathlib import Path
 import os
 import shutil
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 from dotenv import load_dotenv
 from pydantic import BaseModel, SecretStr, field_validator
 from pydantic_core import to_jsonable_python
@@ -281,17 +282,24 @@ def section_field(cfg: Config, key: tuple[str, ...]) -> tuple[bool, Any]:
     return True, portable(to_jsonable_python(field.get_default(call_default_factory=True)))
 
 
-def run_config_changes(cfg: Config, recorded: dict) -> ConfigDiff:
-    """How `cfg` differs from the config a run recorded (its runs/<run_id>/config.yaml).
+def run_config_changes(cfg: Config, recorded: dict,
+                       only: Callable[[tuple[str, ...]], bool] | None = None) -> ConfigDiff:
+    """How `cfg` differs from a recorded config (a run's runs/<run_id>/config.yaml, or the record a stage
+    keeps next to its output: data_record.py).
 
     A key only one side has is a setting the code added or removed since the record was written,
     when it is a field of a section: not a change, because a new setting keeps the old behaviour,
     unless it has a default and is set to something else. An entry of a map the config fills in (a
     corpus added to paths.corpora) is a change like any other. Paths are compared relative to the
-    repo root (`portable`)."""
+    repo root (`portable`).
+
+    `only`: a test on the parts of a key (("chunking", "target_tokens")). A key it rejects is left out
+    of every list, for a record that guards the output of one stage, which only some settings decide."""
     old, new = flatten(portable(recorded)), flatten(portable(cfg.model_dump(mode="json")))
     diff = ConfigDiff([], [], [])
     for key in sorted(old.keys() | new.keys()):
+        if only is not None and not only(key):
+            continue
         if key in old and key in new and old[key] == new[key]:
             continue
         dotted = ".".join(key)
@@ -311,6 +319,66 @@ def shown_value(flat: dict, key: tuple[str, ...]) -> str:
     return json.dumps(flat[key], ensure_ascii=False) if key in flat else "(not set)"
 
 
+def changed_lines(old: dict, new: dict, name: Callable[[tuple[str, ...]], str] = ".".join) -> list[str]:
+    """One "key: old -> new" line for every setting of two (nested) mappings that differs or that only one has,
+    for the records that aren't a config (the settings of a vector file, of a corpus's filtering). `name`
+    turns a key's parts into the key shown."""
+    old, new = flatten(old), flatten(new)
+    return [f"{name(key)}: {shown_value(old, key)} -> {shown_value(new, key)}"
+            for key in sorted(old.keys() | new.keys()) if key not in old or key not in new or old[key] != new[key]]
+
+
+def config_path(cfg: Config) -> Path:
+    """runs/<run_id>/config.yaml: where the run records its config."""
+    return cfg.paths.runs_dir / cfg.run_id / "config.yaml"
+
+
+def check_config(cfg: Config) -> ConfigDiff | None:
+    """How `cfg` differs from the config its run recorded (`run_config_changes`), or None when the run
+    recorded none. Writes nothing; logs the settings that aren't a change. `save_config` refuses on
+    what it finds, and the CLI checks it together with the data folder's guard before it writes."""
+    out = config_path(cfg)
+    if not out.exists():
+        return None
+    diff = run_config_changes(cfg, yaml.safe_load(out.read_text(encoding="utf-8")) or {})
+    if diff.code:
+        log.info("settings the code added or removed since %s was written, not a change: %s",
+                 out.name, "; ".join(diff.code))
+    if diff.unguarded:
+        log.info("changed, but can't change a result: %s", "; ".join(diff.unguarded))
+    return diff
+
+
+def run_changes_text(cfg: Config, diff: ConfigDiff) -> str:
+    """The refusal's lines for a run's record: which run, which file, each changed key."""
+    return (f"the config differs from the one run {cfg.run_id} recorded ({shown_path(config_path(cfg))}):\n"
+            + "".join(f"    {line}\n" for line in diff.changed))
+
+
+RUN_WAYS_ON = ("The stages would replace this run's results with ones made under these settings. Bump run_id "
+               "for a new experiment, or re-run with --accept-config to change this run (its old config.yaml "
+               "is then kept in config_history/)")
+
+
+def write_config(cfg: Config, diff: ConfigDiff | None) -> Path:
+    """Write the resolved config to runs/<run_id>/config.yaml: what `save_config` does after its check.
+    `diff` is what `check_config` found: a changed config (accepted by now) first moves the old record
+    to config_history/."""
+    out = config_path(cfg)
+    if diff is not None and diff.changed:
+        history = out.parent / "config_history" / f"config_{datetime.now():%Y%m%d-%H%M%S}.yaml"
+        history.parent.mkdir(exist_ok=True)
+        shutil.copy2(out, history)
+        log.warning("run %s now records a changed config (--accept-config): %s; the old one is %s",
+                    cfg.run_id, "; ".join(diff.changed), shown_path(history))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        # mode="json" turns Path objects back into strings so yaml.safe_dump can write them;
+        # sort_keys=False keeps the section order of the original YAML.
+        yaml.safe_dump(portable(cfg.model_dump(mode="json")), f, sort_keys=False, allow_unicode=True)
+    return out
+
+
 def save_config(cfg: Config, accept: bool = False) -> Path:
     """Write the resolved config to runs/<run_id>/config.yaml — call at the start of every stage.
 
@@ -320,39 +388,19 @@ def save_config(cfg: Config, accept: bool = False) -> Path:
     configs/default.yaml is edited later.
 
     Guarded: when the run recorded a config before and a setting that can change a result differs
-    (`run_config_changes`), it raises ConfigChanged before anything is written, so the stages never
+    (`check_config`), it raises ConfigChanged before anything is written, so the stages never
     replace a run's results with ones made under other settings unnoticed. Bump run_id for a new
     experiment, or `accept` (the CLI's --accept-config) to change this run: the old record is then
     kept as runs/<run_id>/config_history/config_<when it was replaced>.yaml. Settings the code added
     or removed, and UNGUARDED ones, are only logged.
+
+    The CLI doesn't call this: it checks and writes in two steps (`check_config`, `write_config`), with
+    the guard on the data folder between them (data_record.py).
     """
-    out = cfg.paths.runs_dir / cfg.run_id / "config.yaml"
-    if out.exists():
-        diff = run_config_changes(cfg, yaml.safe_load(out.read_text(encoding="utf-8")) or {})
-        if diff.code:
-            log.info("settings the code added or removed since %s was written, not a change: %s",
-                     out.name, "; ".join(diff.code))
-        if diff.unguarded:
-            log.info("changed, but can't change a result: %s", "; ".join(diff.unguarded))
-        if diff.changed and not accept:
-            raise ConfigChanged(
-                f"the config differs from the one run {cfg.run_id} recorded ({shown_path(out)}):\n"
-                + "".join(f"    {line}\n" for line in diff.changed)
-                + "The stages would replace this run's results with ones made under these settings. Bump run_id "
-                  "for a new experiment, or re-run with --accept-config to change this run (its old config.yaml "
-                  "is then kept in config_history/)")
-        if diff.changed:
-            history = out.parent / "config_history" / f"config_{datetime.now():%Y%m%d-%H%M%S}.yaml"
-            history.parent.mkdir(exist_ok=True)
-            shutil.copy2(out, history)
-            log.warning("run %s now records a changed config (--accept-config): %s; the old one is %s",
-                        cfg.run_id, "; ".join(diff.changed), shown_path(history))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
-        # mode="json" turns Path objects back into strings so yaml.safe_dump can write them;
-        # sort_keys=False keeps the section order of the original YAML.
-        yaml.safe_dump(portable(cfg.model_dump(mode="json")), f, sort_keys=False, allow_unicode=True)
-    return out
+    diff = check_config(cfg)
+    if diff is not None and diff.changed and not accept:
+        raise ConfigChanged(run_changes_text(cfg, diff) + RUN_WAYS_ON)
+    return write_config(cfg, diff)
 
 
 def shown_path(path: Path) -> str:

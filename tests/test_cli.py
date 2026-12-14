@@ -19,7 +19,8 @@ from chunkeval.core.schema import Config
 
 @pytest.fixture
 def config_file(tmp_path, raw_config) -> Path:
-    """The default config with runs_dir in a temp dir, as a file for `--config`."""
+    """The default config with data_dir and runs_dir in a temp dir, as a file for `--config`."""
+    raw_config["paths"]["data_dir"] = str(tmp_path / "data")
     raw_config["paths"]["runs_dir"] = str(tmp_path / "runs")
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw_config), encoding="utf-8")
@@ -69,6 +70,21 @@ def test_stage_targets_accept_the_cli_options(command, cfg):
     for target in stage.targets:
         function = cli.resolve(target)
         inspect.signature(function).bind(cfg, Secrets(), **{o: options[o] for o in stage.options})
+
+
+@pytest.mark.parametrize("command", [name for name, stage in cli.STAGES.items() if stage.data_guard])
+def test_data_guards_accept_the_cli_options(command, cfg):
+    """A stage's guard on the data folder is called like its `run`: (cfg, secrets, **the stage's options)."""
+    stage = cli.STAGES[command]
+    options = {"corpora": ["papers"], "limit": 1, "embedders": ["bge_m3"], "recreate": True, "pilot": 2,
+               "dry_run": True, "corpus": "reports", "yes": True}
+    inspect.signature(cli.load_data_guard(stage)).bind(cfg, Secrets(), **{o: options[o] for o in stage.options})
+
+
+def test_the_data_guards_are_on_the_stages_that_replace_shared_output():
+    """parse, chunk, embed and filter-qa overwrite the data folder; index and gen-qa already refuse until
+    --recreate, and the later stages write to runs/<run_id>/ only."""
+    assert {name for name, stage in cli.STAGES.items() if stage.data_guard} == {"parse", "chunk", "embed", "filter-qa"}
 
 
 def test_every_stage_option_is_registered():

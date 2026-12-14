@@ -10,8 +10,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from chunkeval.core.config import (ConfigChanged, Secrets, collection_name, load_config, load_secrets,
-                              require_secrets, save_config)
+from chunkeval.core.config import (ConfigChanged, Secrets, check_config, collection_name, load_config, load_secrets,
+                              require_secrets, run_config_changes, save_config, write_config)
 from chunkeval.core.schema import REPO_ROOT, Config, workspace_namespace
 
 from conftest import DEFAULT_CONFIG
@@ -186,7 +186,18 @@ def test_invalid_config_rejected(raw_config, mutate, needle):
 # save_config
 # --------------------------------------------------------------------------------------
 
-def test_save_config_round_trip(cfg):
+@pytest.fixture
+def repo_cfg(tmp_path):
+    """The default config with only runs_dir redirected: data_dir stays the repo's data/, which a test of what is
+    saved relative to the repo, or of the names that follow data/, needs (the shared `cfg` has a data_dir in
+    tmp_path). Nothing here writes to data/."""
+    config = load_config(DEFAULT_CONFIG)
+    config.paths.runs_dir = tmp_path / "runs"
+    return config
+
+
+def test_save_config_round_trip(repo_cfg):
+    cfg = repo_cfg
     out = save_config(cfg)
     assert out == cfg.paths.runs_dir / cfg.run_id / "config.yaml"
     saved = yaml.safe_load(out.read_text(encoding="utf-8"))
@@ -273,13 +284,45 @@ def test_a_new_key_that_changes_what_is_computed_is_refused(cfg, edit, refused):
         save_config(cfg)
 
 
-def test_an_older_absolute_record_is_the_same_config(cfg, caplog):
-    """Records written before paths were saved relative hold them absolute: the same paths."""
+def test_changes_can_be_limited_to_some_keys(cfg):
+    """`only` keeps the keys it accepts, in every list: what a record kept next to one stage's output compares."""
     save_config(cfg)
-    edit_record(cfg, lambda r: r["paths"].update(data_dir=str(REPO_ROOT / "data")))
+    recorded = yaml.safe_load(record(cfg).read_text(encoding="utf-8"))
+    cfg.chunking.target_tokens, cfg.retrieval.k_max = 512, 10
+    cfg.ragas.max_workers = 8
+    recorded["chunking"]["old_knob"] = 3                           # a setting the code removed since
+    recorded["parsing"]["body"]["papers"]["start_titles"] = ["x"]
+
+    everything = run_config_changes(cfg, recorded)
+    assert {line.split(":")[0] for line in everything.changed} == {
+        "chunking.target_tokens", "retrieval.k_max", "parsing.body.papers.start_titles"}
+    chunking = run_config_changes(cfg, recorded, only=lambda key: key[0] == "chunking")
+    assert chunking.changed == ["chunking.target_tokens: 256 -> 512"] and chunking.unguarded == []
+    assert chunking.code == ["chunking.old_knob: 3 -> (not set)"]
+    nothing = run_config_changes(cfg, recorded, only=lambda key: key[0] == "analysis")
+    assert (nothing.changed, nothing.code, nothing.unguarded) == ([], [], [])
+
+
+def test_checking_the_run_record_writes_nothing(cfg):
+    """`check_config` and `write_config` are the two halves of `save_config`: the CLI checks both guards between them."""
+    assert check_config(cfg) is None and not record(cfg).exists()          # no record yet
+    write_config(cfg, None)
+    before = record(cfg).read_bytes()
+    cfg.retrieval.k_max = 10
+    diff = check_config(cfg)
+    assert diff.changed == ["retrieval.k_max: 20 -> 10"]
+    assert record(cfg).read_bytes() == before and history(cfg) == []       # a check changes nothing
+    write_config(cfg, diff)                                                 # what is accepted is written
+    assert [p.read_bytes() for p in history(cfg)] == [before] and record(cfg).read_bytes() != before
+
+
+def test_an_older_absolute_record_is_the_same_config(repo_cfg, caplog):
+    """Records written before paths were saved relative hold them absolute: the same paths."""
+    save_config(repo_cfg)
+    edit_record(repo_cfg, lambda r: r["paths"].update(data_dir=str(REPO_ROOT / "data")))
     with caplog.at_level("INFO"):
-        save_config(cfg)
-    assert "not a change" not in caplog.text and history(cfg) == []
+        save_config(repo_cfg)
+    assert "not a change" not in caplog.text and history(repo_cfg) == []
 
 
 # --------------------------------------------------------------------------------------
@@ -339,9 +382,9 @@ def test_secret_follows_provider(cfg):
 # collection_name
 # --------------------------------------------------------------------------------------
 
-def test_collection_name_format(cfg):
-    assert collection_name(cfg, "papers", "sentence", True) == "Papers_sentence_overlap_v2"
-    assert collection_name(cfg, "reports", "recursive", False) == "Reports_recursive_no_overlap_v2"
+def test_collection_name_format(repo_cfg):
+    assert collection_name(repo_cfg, "papers", "sentence", True) == "Papers_sentence_overlap_v2"
+    assert collection_name(repo_cfg, "reports", "recursive", False) == "Reports_recursive_no_overlap_v2"
 
 
 def test_collection_names_are_distinct(cfg):

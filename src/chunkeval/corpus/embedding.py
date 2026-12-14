@@ -25,6 +25,10 @@ GPU: the 16 GB card is shared with Ollama. `run` calls `check_gpu_free` before l
 and stops while Ollama holds one (`ollama ps` must be empty); peak use is ~1.5 GB for bge-m3 and
 ~3.4 GB for Qwen3 at batch 32 (dev chunks).
 
+The .json next to each .npy is also the record the CLI's guard compares (`data_changes`): vectors made with
+other settings than the config's are replaced only with --accept-config, since the cache is shared by every
+run_id with this data dir (core/data_record.py).
+
 Reads:  data/chunks/<corpus>/<method>_<ovl>.jsonl
 Writes: data/embeddings/<embedder>/<corpus>/<method>_<ovl>.npy   (n, dim) float32, rows in chunk-file order
         data/embeddings/<embedder>/<corpus>/<method>_<ovl>.json  chunk_ids in row order + what made the vectors
@@ -47,7 +51,9 @@ from pathlib import Path
 import numpy as np
 import requests
 
+from chunkeval.core import config
 from chunkeval.core.config import Secrets
+from chunkeval.core.data_record import DataChange
 from chunkeval.core.schema import Config
 from chunkeval.core.store import write_json
 from chunkeval.corpus.chunking.base import load_chunks
@@ -345,6 +351,47 @@ def load_embeddings(cfg: Config, embedder: str, corpus: str, variant: str, chunk
     vectors = np.load(npy_path)
     check_vectors(vectors, len(chunk_ids), spec.dim, where)
     return vectors
+
+
+def settings_key(embedder: str, key: str) -> str:
+    """The config key of a setting an `EmbedderSpec` records: embedding.models.<embedder>.<key>; the
+    dtype is no config setting (DTYPE)."""
+    return key if key == "dtype" else f"embedding.models.{embedder}.{key}"
+
+
+def data_changes(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str]) -> list[DataChange]:
+    """The CLI's guard on the data folder (`cli.Stage.data_guard`, same arguments as `run`): for each file `run`
+    would write (the selected corpora's chunk files, in the config's variants, for the selected embedders), the
+    settings its .json records against the embedder's. A file whose vectors were made with other settings
+    would be replaced: one line per corpus, embedder and setting, however many variants differ the same way.
+
+    Not a change: a chunk file that changed under the same settings (`chunk` guards that), a .npy without its
+    .json (an embed that was interrupted: the .json is removed first and written last), and a .json that
+    can't be read (`is_cached` fails on it, as before). Writes nothing."""
+    specs = load_specs(cfg)
+    changes = []
+    for name in embedders:
+        for corpus in corpora:
+            lines: dict[str, None] = {}
+            for variant in variants(cfg):
+                npy_path = cache_path(cfg, name, corpus, variant)
+                meta_path = npy_path.with_suffix(".json")
+                if not (cfg.paths.data_dir / "chunks" / corpus / f"{variant}.jsonl").exists():
+                    continue                         # `run` stops on it before writing anything
+                if not (npy_path.exists() and meta_path.exists()):
+                    continue
+                try:
+                    recorded = json.loads(meta_path.read_text(encoding="utf-8")).get("settings")
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if recorded == specs[name].settings:
+                    continue
+                lines |= dict.fromkeys(config.changed_lines(
+                    recorded if isinstance(recorded, dict) else {}, specs[name].settings,
+                    lambda key: settings_key(name, key[0])))
+            if lines:
+                changes.append(DataChange(config.shown_path(cfg.embedding_cache_dir / name / corpus), tuple(lines)))
+    return changes
 
 
 def run(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str]) -> None:

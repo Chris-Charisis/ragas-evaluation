@@ -12,13 +12,20 @@ What every stage gets from here, so stage code doesn't repeat it:
   2. the lock on <runs_dir>/.lock (core/lock.py), so only one stage runs at a time: a second one is
      refused at once, with the name of the one that runs, before it writes anything. Held until the
      stage and the unloading of its models are over, for every command;
-  3. the resolved config saved to runs/<run_id>/config.yaml (what this run actually used; not for
-     remove-corpus, which is no part of a run, nor export-ragas, which only reads one). Refused when a setting that can change a result
-     differs from what the run recorded before, unless --accept-config (config.save_config);
-  4. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
-  5. for stages with local LLM roles: `check_ollama` on the stage's own models before, and those
+  3. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
+  4. two guards, both checked before anything is written, and cleared together by --accept-config. One refusal
+     names every change, so nobody accepts a replacement they weren't shown (exit code 1, no traceback):
+       - the run's: a setting that can change a result differs from what the run recorded before
+         (config.check_config; not for remove-corpus, which is no part of a run, nor export-ragas, which only
+         reads one);
+       - the data folder's, for the stages whose output every run_id with this data dir shares (`parse`,
+         `chunk`, `embed`, `filter-qa`: `Stage.data_guard`, core/data_record.py): the settings that built
+         the output there differ from this config's, or nothing recorded them;
+  5. the resolved config saved to runs/<run_id>/config.yaml (what this run actually used), only when
+     both guards let the stage go on;
+  6. for stages with local LLM roles: `check_ollama` on the stage's own models before, and those
      models unloaded after (even when the stage fails), so the GPU is free for the next stage;
-  6. the stage's `run(cfg, secrets, **options)`, timed.
+  7. the stage's `run(cfg, secrets, **options)`, timed.
 
 Adding a stage option: register it in OPTIONS, list it in the stage's `options`, and add the
 keyword argument (same name) to that stage's `run`. tests/test_cli.py checks that they match.
@@ -35,7 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable
 
-from chunkeval.core import config
+from chunkeval.core import config, data_record
 from chunkeval.core.lock import StageRunning, stage_lock
 from chunkeval.core.schema import Config
 from chunkeval.core.store import run_dir
@@ -51,26 +58,34 @@ class Stage:
     # False for a command that is no part of a run (remove-corpus) or only reads its results
     # (export-ragas): it must not overwrite the config.yaml a finished run recorded.
     saves_config: bool = True
+    # "module:function" of the guard on what this stage replaces in the data folder (core/data_record.py): called
+    # like `run`, with (cfg, secrets, **options), it returns the `DataChange`s this call would make, writing
+    # nothing. None for a stage that writes nothing there that another run_id's settings could have decided.
+    data_guard: str | None = None
 
 
 STAGES: dict[str, Stage] = {
     "parse": Stage("Stage 1: PDFs -> CanonicalDoc JSON (Docling)",
-                   ("chunkeval.corpus.parsing:run",), ("corpora", "limit")),
+                   ("chunkeval.corpus.parsing:run",), ("corpora", "limit"),
+                   data_guard="chunkeval.corpus.parsing:data_changes"),
     "audit": Stage("Stage 1b: audit the parsed corpus before chunking (OCR, body, titles, garbled text, "
                    "languages, duplicates, size); flags only, changes nothing",
                    ("chunkeval.corpus.audit:run",), ("corpora",)),
     # No --limit: its chunk files are the ones a full run writes, so a limited run would replace them.
     # A smoke test on a few documents uses configs/smoke.yaml, a data dir of its own.
     "chunk": Stage("Stage 2: CanonicalDoc -> chunks for every (method, overlap) + size stats",
-                   ("chunkeval.corpus.chunking:run",), ("corpora",)),
+                   ("chunkeval.corpus.chunking:run",), ("corpora",),
+                   data_guard="chunkeval.corpus.chunking:data_changes"),
     "embed": Stage("Stage 2b: embed chunks with bge-m3 (primary) and Qwen3-Embedding (secondary), cached (GPU)",
-                   ("chunkeval.corpus.embedding:run",), ("corpora", "embedders")),
+                   ("chunkeval.corpus.embedding:run",), ("corpora", "embedders"),
+                   data_guard="chunkeval.corpus.embedding:data_changes"),
     "index": Stage("Stage 3: load chunks + both named vectors into the v2 Weaviate collections",
                    ("chunkeval.corpus.indexing:run",), ("corpora", "limit", "recreate")),
     "gen-qa": Stage("Stage 4: generate Q-A pairs with located evidence spans",
                     ("chunkeval.qa.generation:run",), ("corpora", "limit", "recreate")),
     "filter-qa": Stage("Stage 5: deterministic checks + critic + dedup + final sample",
-                       ("chunkeval.qa.filtering:run",), ("corpora",)),
+                       ("chunkeval.qa.filtering:run",), ("corpora",),
+                       data_guard="chunkeval.qa.filtering:data_changes"),
     "retrieve": Stage("Stage 6: top-k retrieval per question, collection and embedder + span metrics",
                       ("chunkeval.evaluation.retrieval:run", "chunkeval.evaluation.retrieval_metrics:run"),
                       ("corpora", "embedders")),
@@ -145,9 +160,12 @@ def build_parser() -> argparse.ArgumentParser:
         if stage.saves_config:
             p.add_argument("--accept-config", action="store_true",
                            help="go ahead although the config differs from the one this run_id recorded "
-                                "(runs/<run_id>/config.yaml; the old one is kept in config_history/); default: "
-                                "refuse, so no stage replaces a run's results under other settings unnoticed. "
-                                "For a new experiment, bump run_id instead")
+                                "(runs/<run_id>/config.yaml; the old one is kept in config_history/), or, for "
+                                "parse, chunk, embed and filter-qa, from the settings that built the output in "
+                                "the data folder (or nothing recorded them): that output is replaced. Default: "
+                                "refuse, so no stage replaces results under other settings unnoticed. "
+                                "For a new experiment, bump run_id and give it a data folder of its own "
+                                "(paths.data_dir) instead")
     return parser
 
 
@@ -173,11 +191,21 @@ def stage_options(stage: Stage, args: argparse.Namespace, cfg: Config) -> dict[s
     return options
 
 
+def _import(target: str) -> Callable[..., Any]:
+    module, _, function = target.partition(":")
+    return getattr(importlib.import_module(module), function)
+
+
 def resolve(target: str) -> Callable[..., None]:
     """Import "package.module:function" now — not at start-up, so e.g. `chunk` never loads
     docling, openai or ragas."""
-    module, _, function = target.partition(":")
-    return getattr(importlib.import_module(module), function)
+    return _import(target)
+
+
+def load_data_guard(stage: Stage) -> Callable[..., list[data_record.DataChange]] | None:
+    """The stage's guard on the data folder (`Stage.data_guard`), or None. Imported on its own, not through
+    `resolve`: the tests replace `resolve` with fakes of the stage functions, and the guard must stay the real one."""
+    return _import(stage.data_guard) if stage.data_guard else None
 
 
 def ollama_models(command: str, cfg: Config) -> list[str]:
@@ -231,35 +259,69 @@ def main(argv: list[str] | None = None) -> None:
     config.require_secrets(args.command, cfg, secrets)
     options = stage_options(stage, args, cfg)
     functions = [resolve(target) for target in stage.targets]
+    guard = load_data_guard(stage)
 
     # 2. One stage at a time, from here until the stage and the unloading of its models are over.
     # A refusal goes to the console only: nothing has been written yet, and it must stay so (it
     # would leave a run folder, a log file or, with --accept-config, a changed record behind).
     try:
         with stage_lock(cfg, args.command):
-            run_stage(args, stage, cfg, secrets, options, functions)
+            run_stage(args, stage, cfg, secrets, options, functions, guard)
     except StageRunning as e:
         log.error("%s", e)
         raise SystemExit(1) from None
 
 
+def refusal_text(cfg: Config, command: str, run_diff: config.ConfigDiff | None,
+                 data: list[data_record.DataChange]) -> str | None:
+    """Why the stage can't go on without --accept-config, or None. One text for both guards, so that the
+    one --accept-config that clears them never accepts a replacement the user wasn't shown."""
+    run_changed = run_diff is not None and bool(run_diff.changed)
+    if not run_changed and not data:
+        return None
+    if not data:
+        return config.run_changes_text(cfg, run_diff) + config.RUN_WAYS_ON
+    text = config.run_changes_text(cfg, run_diff) if run_changed else ""
+    return text + data_record.changes_text(data) + data_record.ways_on(command, data, run_changed)
+
+
 def run_stage(args: argparse.Namespace, stage: Stage, cfg: Config, secrets: config.Secrets,
-              options: dict[str, Any], functions: list[Callable[..., None]]) -> None:
-    """Steps 3.–6.: what `main` does for a stage once it holds the lock."""
-    # 3.–4. Keep a log file, and record what this run used: refused, before any work, when that
-    # would change what the run recorded before (the refusal is in the log too).
+              options: dict[str, Any], functions: list[Callable[..., None]],
+              guard: Callable[..., list[data_record.DataChange]] | None = None) -> None:
+    """Steps 3.–7.: what `main` does for a stage once it holds the lock."""
+    # 3.–5. Keep a log file. Check both guards, writing nothing: what the run recorded, and what built the
+    # output in the data folder. Refused, before any work, when either differs and there is no
+    # --accept-config (the refusal is in the log too, and names both). Only then record what this run used,
+    # so a refused new experiment leaves no config.yaml behind, which would make the run's guard refuse the
+    # corrected config, the one with a data folder of its own.
     file_handler = add_log_file(cfg, args.command)
     try:
-        saved = (config.save_config(cfg, args.accept_config) if stage.saves_config
-                 else "(not saved: no part of a run)")
-    except config.ConfigChanged as e:
+        run_diff = config.check_config(cfg) if stage.saves_config else None
+        data = guard(cfg, secrets, **options) if guard else []
+        refusal = refusal_text(cfg, args.command, run_diff, data)
+    except data_record.CheckFailed as e:
         log.error("%s", e)
         close_log_file(file_handler)
         raise SystemExit(1) from None
+    except KeyboardInterrupt:
+        log.warning("stage %s interrupted while checking the settings", args.command)
+        close_log_file(file_handler)
+        raise SystemExit(130) from None
+    except Exception:
+        log.exception("stage %s: the check of the settings failed", args.command)
+        close_log_file(file_handler)
+        raise SystemExit(1) from None
+    if refusal and not args.accept_config:
+        log.error("%s", refusal)
+        close_log_file(file_handler)
+        raise SystemExit(1)
+    data_record.warn_accepted(data)
+    saved = (config.write_config(cfg, run_diff) if stage.saves_config
+             else "(not saved: no part of a run)")
     log.info("stage %s | run_id %s | options %s | config saved to %s",
              args.command, cfg.run_id, options, saved)
 
-    # 5.–6. Preflight, run, always free the GPU.
+    # 6.–7. Preflight, run, always free the GPU.
     models = ollama_models(args.command, cfg)
     start = time.monotonic()
     try:

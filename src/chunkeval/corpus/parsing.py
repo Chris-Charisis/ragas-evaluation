@@ -16,8 +16,12 @@ Why:
 Doc ids: a document's id is its file name without `.pdf`, and it must be unique across the corpora
 of a data dir (question ids hold no corpus): `run` refuses a clash before parsing (`doc_id_clashes`).
 
+What decides a corpus's documents is recorded in data/parsed/<corpus>/_settings.yaml, written before the
+folder is touched. The CLI refuses a `parse` under other settings (`data_changes`) until --accept-config: the
+parsed documents are shared by every run_id with this data dir (core/data_record.py).
+
 Reads:  PDFs from cfg.paths.corpora[<corpus>], data/parsed/*/ and data/qa/raw.provenance.json (doc ids)
-Writes: data/parsed/<corpus>/<doc_id>.json
+Writes: data/parsed/<corpus>/<doc_id>.json, data/parsed/<corpus>/_settings.yaml (the record), _failures.jsonl
 Next:   chunking/* and qa/generation.py
 """
 from __future__ import annotations
@@ -34,8 +38,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
+from chunkeval.core import data_record
 from chunkeval.core.config import Secrets
 from chunkeval.core.schema import REPO_ROOT, BodyRule, Config
 from chunkeval.core.store import write_json, write_jsonl
@@ -791,6 +796,9 @@ def parse_corpus(corpus: str, cfg: Config, limit: int | None = None) -> list[Pat
       failures of the LAST run; `.jsonl` keeps it out of the `*.json` glob of later stages).
     - A JSON whose PDF is no longer in the corpus folder is deleted: later stages read every
       `*.json` there, so a document taken out of the corpus would otherwise stay in it.
+    - The settings that decide the documents go to _settings.yaml first, before anything in the folder
+      changes, so a run stopped by Ctrl+C resumes under the same record (`data_changes`). A record that
+      already holds these settings stays as it is: it names the run that built the folder.
     """
     pdf_dir = cfg.paths.corpora[corpus]
     if not pdf_dir.is_dir():
@@ -800,6 +808,7 @@ def parse_corpus(corpus: str, cfg: Config, limit: int | None = None) -> list[Pat
     if not pdfs:
         raise FileNotFoundError(f"corpus '{corpus}': no PDFs in {pdf_dir}")
     out_dir = cfg.paths.data_dir / "parsed" / corpus
+    data_record.ensure_record(out_dir, cfg, decides_documents(corpus), RECORD_SECTIONS)
     stems = {p.stem for p in all_pdfs}
     for orphan in sorted(out_dir.glob("*.json")):
         if orphan.stem not in stems:
@@ -900,6 +909,36 @@ def doc_id_clashes(cfg: Config, corpora: list[str]) -> list[str]:
             if other is not None:
                 clashes.append(f"{pdf} and {other}")
     return clashes
+
+
+# The sections of the record that `decides_documents` looks at.
+RECORD_SECTIONS = ("parsing", "paths")
+
+
+def decides_documents(corpus: str) -> Callable[[tuple[str, ...]], bool]:
+    """Whether a config key (its parts) decides the parsed documents of `corpus`: everything under `parsing`
+    but skip_section_titles (only gen-qa reads it) and another corpus's body rule; and the corpus's own PDF
+    folder, because `parse_corpus` deletes the JSON of every document whose PDF isn't in it. A setting not
+    listed as an exception counts, so a new one is guarded by default."""
+    def decides(key: tuple[str, ...]) -> bool:
+        if key[0] == "parsing":
+            if key[1:2] == ("skip_section_titles",):
+                return False
+            return not (key[1:2] == ("body",) and len(key) > 2 and key[2] != corpus)
+        return key[:3] == ("paths", "corpora", corpus)
+    return decides
+
+
+def data_changes(cfg: Config, secrets: Secrets, corpora: list[str],
+                 limit: int | None = None) -> list[data_record.DataChange]:
+    """The CLI's guard on the data folder (`cli.Stage.data_guard`, same arguments as `run`): for each corpus
+    whose folder holds parsed documents, what a `parse` under this config would change against the record
+    that folder keeps. Writes nothing; a folder without a record, or with one that can't be read, is a
+    change without a comparison. A corpus without documents has nothing to protect."""
+    changes = (data_record.check_folder(cfg.paths.data_dir / "parsed" / corpus, "*.json", cfg,
+                                        decides_documents(corpus), RECORD_SECTIONS)
+               for corpus in corpora)
+    return [c for c in changes if c is not None]
 
 
 def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = None) -> None:

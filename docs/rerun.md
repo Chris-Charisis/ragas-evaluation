@@ -279,7 +279,9 @@ Leave everything else as it is: it was decided on purpose (see the comments next
 
 Settle them before the first stage: from then on, a stage under this `run_id` refuses when a setting
 differs from the config the run recorded, until you bump `run_id` or pass `--accept-config`
-([the guard](development.md#the-guard-on-a-runs-config)).
+([the guard](development.md#the-guard-on-a-runs-config)). `parse`, `chunk`, `embed` and `filter-qa` also
+refuse when a setting differs from the one that built their output in `data/`, whatever the `run_id`
+([the guard on the data folder](development.md#the-guard-on-the-data-folder)).
 
 ## 8. Run the pipeline
 
@@ -289,6 +291,15 @@ so a closed terminal doesn't stop them.
 
 The times are from the source machine (RTX 5070 Ti, 300 documents, 2026-10-20); "est." marks the one
 not measured on the full corpus yet.
+
+**If `data/` already holds output made before the data folder's guard** (the source machine's, or a copy of
+it), `parse` (8.1 and 8.2), `chunk` (8.3) and `filter-qa` (8.7) each refuse once, with "nothing recorded how its
+output was built": the guard compares the settings that built the output, and nothing recorded them. Run that
+command again with one `--accept-config`, and **only with the config that built the data** (`configs/default.yaml`
+as it was): it takes the output as built by that config, and the stage records its settings, so the next run
+asks nothing. `embed` doesn't ask, because its vectors record their settings already, and neither does a new
+machine, where `data/` holds only the corpus (step 6) and each stage records its settings the first time
+([details](development.md#the-guard-on-the-data-folder)).
 
 | Step | Stage | Time |
 |---|---|---|
@@ -342,6 +353,10 @@ PDF is deleted:
 ```bash
 uv run chunkeval parse && uv run chunkeval audit
 ```
+
+A change to a `parsing` setting (a body rule, say) is refused until `--accept-config`: the parsed
+documents record the settings that built them ([the guard](development.md#the-guard-on-the-data-folder)),
+and so does the run's `config.yaml`. One `--accept-config` takes both.
 
 Repeat until only accepted warnings are left. **The corpus must be final before the next step:** adding
 or removing a document later changes the top-k of every question, and everything from `chunk` on would
@@ -409,11 +424,12 @@ blind sample of 50 pairs to label: `runs/<run_id>/filter_qa_labelling.csv`.
 2. Compare the labels with the filter's decisions ([hand labelling](qa.md#q-a-filtering-filter-qa):
    precision from the kept pairs, a rough recall from the rejected ones).
 3. If the critic rejects too many good pairs, lower the threshold to the agreed fallback, then re-run.
-   This asks the critic nothing again:
+   This asks the critic nothing again. The run's `config.yaml` and the question set both recorded the
+   old threshold, so the re-run asks for `--accept-config`, which takes both:
 
 ```bash
 sed -i -E 's/^(  critic_min_score: )4/\13/' configs/default.yaml     # only if step 3 says so
-uv run chunkeval filter-qa
+uv run chunkeval filter-qa --accept-config
 ```
 
 Check the yield in `runs/<run_id>/filter_qa_summary.json`: kept questions per corpus against
