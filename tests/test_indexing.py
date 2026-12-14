@@ -21,7 +21,7 @@ from chunkeval.core.store import write_jsonl
 from chunkeval.corpus import indexing
 from chunkeval.corpus.chunking.base import Chunk
 from chunkeval.corpus.embedding import cache_path, embed_chunk_file, load_specs
-from chunkeval.corpus.indexing import (PROPERTIES, connect, create_collection, index_chunks, load_variant,
+from chunkeval.corpus.indexing import (PROPERTIES, connect, create_collection, index_chunks, limit_rows, load_variant,
                                        provenance, run, stored_provenance, verify_collection)
 
 # Out of order on purpose: --limit must sort by doc_id. Under word tokenization "paper_4" would
@@ -92,6 +92,14 @@ def test_limit_takes_the_first_docs_with_their_own_vectors(stage):
     assert [c.chunk_id for c in first] == [chunks[i].chunk_id for i in rows]
     for name in vectors:
         np.testing.assert_array_equal(first_vectors[name], vectors[name][rows])
+
+
+def test_limit_rows_are_those_of_the_first_documents_sorted_by_doc_id():
+    """`load_variant` and `chunkeval status` cut by it: the first N doc ids in sorted order, not in file order."""
+    chunks = [dataclasses.replace(make_chunks(n=1)[0], doc_id=doc)
+              for doc in ("paper_9", "paper_10", "paper_2", "paper_10", "paper_1")]
+    assert limit_rows(chunks, None) == [0, 1, 2, 3, 4]
+    assert limit_rows(chunks, 2) == [1, 3, 4]                     # paper_1 and paper_10
 
 
 def test_load_variant_names_the_missing_stage(stage):

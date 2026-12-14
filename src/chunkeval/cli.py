@@ -1,4 +1,4 @@
-"""Command-line entry point: one subcommand per stage.
+"""Command-line entry point: one subcommand per stage, and `status`.
 
 Usage:  uv run chunkeval <command> [options] [--config configs/default.yaml] [-v]
    or:  uv run python -m chunkeval.cli <command> …
@@ -6,6 +6,9 @@ Usage:  uv run chunkeval <command> [options] [--config configs/default.yaml] [-v
 Examples:
         uv run chunkeval parse --corpus papers --limit 2      # smoke test on 2 PDFs
         uv run chunkeval parse                                # every corpus in the config
+        uv run chunkeval status [--json]                      # which stages are done, stale or missing
+
+`status` is no stage and is not in STAGES: it only reads (status.py), so none of what follows happens for it.
 
 What every stage gets from here, so stage code doesn't repeat it:
   1. config validated, secrets checked for this stage (fail in the first second);
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -145,6 +149,11 @@ OPTIONS: dict[str, Callable[[argparse.ArgumentParser], Any]] = {
 }
 
 
+STATUS_HELP = ("Whether each stage's output is missing, partial, up to date, stale or unknown, judged against the "
+               "files on disk now. Only reads: it writes nothing, takes no lock (so it works while a stage runs) "
+               "and needs no secrets")
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Options every stage has; `parents=` puts them after the subcommand: `chunkeval parse -v`.
     common = argparse.ArgumentParser(add_help=False)
@@ -167,6 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 "refuse, so no stage replaces results under other settings unnoticed. "
                                 "For a new experiment, bump run_id and give it a data folder of its own "
                                 "(paths.data_dir) instead")
+    p = sub.add_parser("status", help=STATUS_HELP, description=STATUS_HELP, parents=[common])
+    p.add_argument("--json", action="store_true",
+                   help="print one JSON object (what the UI reads) instead of the text")
     return parser
 
 
@@ -244,10 +256,29 @@ def _elapsed(start: float) -> str:
     return progress.format_duration(time.monotonic() - start)
 
 
+def status_command(args: argparse.Namespace) -> None:
+    """`chunkeval status`: print the report (status.py), as JSON with --json. It only reads: no lock, no
+    secrets required, no run folder, log file, progress file or config.yaml. Exit code 0 whatever the states;
+    a config that can't be loaded fails as it does for a stage. `status` is imported here, not at start-up: it
+    imports the stage modules."""
+    from chunkeval import status
+
+    cfg = config.load_config(args.config)
+    secrets = config.load_secrets()
+    try:
+        report = status.collect(cfg, secrets, args.config)
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    print(json.dumps(report, indent=2) if args.json else status.render(report))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    stage = STAGES[args.command]
     setup_logging(args.verbose)
+    if args.command == "status":
+        status_command(args)
+        return
+    stage = STAGES[args.command]
 
     # 1. Everything that can fail fast, before any work.
     cfg = config.load_config(args.config)

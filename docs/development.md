@@ -6,7 +6,8 @@ Module paths in these docs are relative to `src/chunkeval/`. The folders follow 
 
 ```
 src/chunkeval/
-├── cli.py              entry point, one subcommand per stage (`uv run chunkeval …`)
+├── cli.py              entry point, one subcommand per stage, and `status` (`uv run chunkeval …`)
+├── status.py           `chunkeval status`: which stages are missing, partial, up to date, stale or unknown; reads only
 ├── core/               shared by every stage, no pipeline logic
 │   ├── schema.py       pydantic models of configs/*.yaml (`Config`) and REPO_ROOT
 │   ├── config.py       load_config (with `extends`) / save_config (guarded), secrets from .env, collection_name
@@ -68,7 +69,7 @@ src/chunkeval/
 ### One stage at a time
 
 Two stages at once would compete for the one GPU and write to the same files, so `cli.main` takes a file lock (`core/lock.py`) and holds it until everything it does for the stage is over, the unloading of the Ollama models included: the GPU is free only after that.
-- **One lock for the runs folder:** `<runs_dir>/.lock`, so it covers every `run_id` under it. Every command takes it, also `report`, `export-ragas`, `remove-corpus` and `eval --dry-run`: each reads or writes files another stage may be changing. There is no option to skip it.
+- **One lock for the runs folder:** `<runs_dir>/.lock`, so it covers every `run_id` under it. Every command takes it, also `report`, `export-ragas`, `remove-corpus` and `eval --dry-run`: each reads or writes files another stage may be changing. There is no option to skip it. **The one exception is [`chunkeval status`](#status)**: it is no stage, it writes nothing, and it is most needed while a stage runs, so it only looks at the lock (`lock.probe`) to say who holds it.
 - **It doesn't wait for a stage to end.** A second stage exits at once with code 1, no traceback, and names the stage that runs, its `run_id`, its start time and its process number. Wait for that stage to end, or stop it with Ctrl+C in its own terminal. The one pause: when the lock is taken, `stage_lock` tries once more after 0.05 s before it refuses, whatever the file holds. A reader's `lock.probe` holds the lock for an instant, and the file can't tell that from a stage: after a kill it still holds the dead stage's details, and a stage that has just taken the lock hasn't written its own yet. A real refusal therefore takes 0.05 s longer.
 - **A refused stage writes nothing:** no run folder, no log file, no progress file (the running stage's stays as it is), no change to the run's `config.yaml` or `config_history/`, also with `--accept-config`. The refusal goes to the console only. The lock comes after the config, the secrets and the options are checked, and before anything is written.
 - **The OS releases it** (`fcntl.flock`) when the process ends, on a kill too, so there's never a stale lock to delete. Success, failure, Ctrl+C and the config guard's refusal all release it.
@@ -119,6 +120,56 @@ Both do nothing when no stage is tracked, so a stage function called directly (a
 2. Call `progress.advance()` once per unit, in the stage's own thread, after the unit's work, on every path through the loop (a `continue` that skips the unit still counts it, when the total includes it). A unit that needed no work (it was cached or up to date) is `progress.advance(skipped=True)`: it counts as done, but stays out of the time left. A unit that failed was work.
 3. For LLM requests, don't call it yourself: pass `progress=True` to `ChatLLM.chat_many`, which counts each finished request (failed ones too) after `on_result`. The default is `False`, so a batch that is only a part of a step (`gen-qa` asks one per document) doesn't count.
 4. Don't split or re-batch a call to get finer progress when its batch composition can change the result: the embeddings of the finished study must stay identical.
+
+### Status
+
+`uv run chunkeval status [--config configs/default.yaml] [--json] [-v]` says, for each stage, whether its output is **missing, partial, up to date, stale or unknown**, judged against the files on disk now (`status.py`; the JSON is what the UI's Run screen reads). It checks `parse`, `audit`, `chunk`, `embed` and `index`; the later stages are added as their checks are built, and it lists only the stages it checks.
+
+**What it never does:** it is no `cli.Stage` (not in `cli.STAGES`), so none of [what the CLI does around every stage](#the-cli) happens for it. It creates and writes nothing, anywhere: no lock file, run folder, log file, progress file, `config.yaml`, data record or cache. It doesn't take the lock ([why](#one-stage-at-a-time)), so it works while a stage runs, and it reads files that stage may be changing. It doesn't check secrets: a missing key only makes the check that needs it `unknown`. Logging goes to stderr; with `--json`, stdout holds one JSON object and nothing else. The exit code is 0 whatever the states, and a config that can't be loaded fails as it does for a stage. It checks every corpus of the config (no `--corpus`).
+
+**A stage's state comes from its items** (documents, files, collections):
+
+| State | When |
+|---|---|
+| `up_to_date` | every item is |
+| `stale` | any item is: it was made from other inputs or settings than the ones on disk now |
+| `unknown` | none is stale, and any item can't be judged: Weaviate is down, nothing recorded how it was made, or the check itself failed |
+| `missing` | nothing is there |
+| `partial` | the rest: a mix of up to date and missing, or a collection built with `--limit` |
+
+Each stage is judged against its inputs as they are, not as they would be after an upstream stage re-runs: a stale `parse` doesn't make `chunk` stale. A check that raises makes only its stage `unknown`, with `"<ExceptionType>: <message>"` as the detail (the traceback is in the log with `-v`), and the others are still checked.
+
+**What each check compares:**
+
+| Stage | Items | Up to date when | Stale when |
+|---|---|---|---|
+| `parse` | each PDF of each corpus | `parsing._is_up_to_date` holds for its JSON | the PDF or a setting that decides the document changed; a JSON whose PDF is gone (`parse` deletes it). A corpus folder that is missing or has no PDFs is missing. The PDFs that failed in the last parse (`_failures.jsonl`) are a detail only |
+| `audit` | `runs/<run_id>/audit.json` | nothing it read is newer | a parsed document or `_failures.jsonl` is newer than it, it doesn't cover every configured corpus, or a document it covers is no longer parsed (file times only show what is new). It records nothing of what it read, so file times decide |
+| `chunk` | each chunk file of each corpus | the record next to the files (`_settings.yaml`) matches `chunking`, and the documents are the parsed ones | a `chunking` setting differs (named), a parsed document is newer than the oldest chunk file, the documents in the chunk files aren't the parsed ones, or **the last `chunk` run didn't finish**: a finished run writes `_size_stats.json` after every variant, so a chunk file newer than it (or no such file) is the work of a stopped run, and a chunk file older than the record was made under the previous settings (`chunk` writes the record before its first variant and leaves an unchanged one alone). Only strictly newer or older counts, so files that share a time are fine. `unknown` when no record says how they were made (the finished study's chunks predate it) or it can't be read |
+| `embed` | each (embedder, corpus, variant) | `embedding.is_cached` holds | other settings than the embedder's (named), or the chunk file changed since, or its `.json` can't be read. Missing when the `.npy`, its `.json` or the chunk file is absent |
+| `index` | each (corpus, method, overlap) collection | its stored provenance equals `indexing.provenance` of the chunk file | the provenance differs (the keys that differ are named), none is stored, the chunk file is gone, or the collection has another number of objects than the provenance's `n` (an interrupted `index`: it writes the provenance when it creates the collection, before it inserts, and a re-run refuses until `--recreate`). Built with `--limit N` is `partial`. No vectors are loaded and `verify_collection` isn't called: the provenance and one count query |
+
+`index` needs Weaviate: without the key, or when the connection fails, it is `unknown`. The weaviate client's own timeouts apply, unchanged: a stopped server refuses the connection at once (0.02 s measured), one that can't be reached waits for the 5 s connect timeout, and one that accepts the connection but never answers for the 30 s read timeout of a GET.
+
+**The JSON:**
+```
+{"run_id", "config", "data_dir",           # paths as `config.shown_path` gives them
+ "checked": "2026-12-14T10:00:00",         # local time, to the second
+ "running": {"stage", "run_id", "pid", "started"} | {} | null,    # who holds the lock now, under any run_id; {}: held, details unreadable
+ "config_changes": ["key: old -> new", …] | null,                 # `config.check_config`; null when the run has no config.yaml
+ "warnings": ["can't read the lock: …", …],                       # [] normally; one line for each run-level read that failed
+ "stages": [{"stage", "state", "summary", "details", "last_run"}, …]}
+```
+`summary` counts the items that are up to date (`"4 of 300 documents"`). `details` has one line per corpus and kind of problem, naming at most 5 items and "…" for the rest; it is empty when the stage is up to date. `last_run` is `progress.read(cfg, stage)`: the stage's last invocation, a dead "running" one as `stopped` ([progress](#progress)), or null. **`warnings`** is what tells a read that failed from "nothing there": `running` and `config_changes` are also null when the lock is free or the run has no `config.yaml`, so when `lock.probe` or `config.check_config` can't read their file, the field stays null and a line says what couldn't be read and why. The same for a stage's `last_run`, which `progress.read` also gives as null for a progress file that is there and can't be read (cut off, not a JSON object, no permission; it never raises for its own file), so when it gives null status looks at the file itself; the line names the stage, and a stage that never ran gets none. `progress.read` raises only when it needs the lock for a "running" record and the lock file can't be opened, which is a warning too. The text output has the same, one line per stage with its details and its last run indented under it:
+```
+run smoke, config configs/smoke.yaml, data data/smoke, checked 2026-12-14 18:29
+parse  partial     4 of 300 documents
+    papers: 148 of 150 PDFs not parsed: paper_100.pdf, paper_101.pdf, paper_102.pdf, paper_103.pdf, paper_104.pdf, …
+    last run: done 2026-12-14 10:02, took 1m04s
+```
+A running stage shows its step and the time left, as [progress](#progress) defines it, and each warning is a `warning:` line under the run line. A record of the wrong types never crashes the text.
+
+**Adding a check:** write `check_<stage>(cfg, secrets) -> status.Check` and add it to `status.CHECKS`, in pipeline order (`tests/test_status.py` checks the order against `cli.STAGES`). Import a heavy stage module (one that imports weaviate or ragas) inside the check, so a check that isn't reached doesn't pay for it.
 
 ### The guard on a run's config
 

@@ -94,13 +94,22 @@ def connect(cfg: Config, api_key: str) -> weaviate.WeaviateClient:
     return client
 
 
+def limit_rows(chunks: list[Chunk], limit: int | None) -> list[int]:
+    """The rows of `chunks` that `--limit` keeps: those of the first `limit` documents, sorted by doc_id, so a
+    smoke test always picks the same ones; every row without a limit."""
+    if not limit:
+        return list(range(len(chunks)))
+    docs = set(sorted({c.doc_id for c in chunks})[:limit])
+    return [i for i, c in enumerate(chunks) if c.doc_id in docs]
+
+
 def load_variant(cfg: Config, corpus: str, variant: str,
                  limit: int | None = None) -> tuple[list[Chunk], dict[str, np.ndarray]]:
     """The chunks of one chunk file, and their cached vectors by embedder name (row i = chunk i).
 
     `load_embeddings` refuses a cache whose chunk_ids differ from the file's (order included) or
     that was made with other settings than the config's. `limit`: only the chunks of the first N
-    documents, sorted by doc_id, so a smoke test always picks the same ones.
+    documents, sorted by doc_id (`limit_rows`).
     """
     path = cfg.paths.data_dir / "chunks" / corpus / f"{variant}.jsonl"
     if not path.exists():
@@ -109,8 +118,7 @@ def load_variant(cfg: Config, corpus: str, variant: str,
     ids = [c.chunk_id for c in chunks]
     vectors = {name: load_embeddings(cfg, name, corpus, variant, ids) for name in vector_names(cfg)}
     if limit:
-        docs = set(sorted({c.doc_id for c in chunks})[:limit])
-        rows = [i for i, c in enumerate(chunks) if c.doc_id in docs]
+        rows = limit_rows(chunks, limit)
         chunks = [chunks[i] for i in rows]
         vectors = {name: matrix[rows] for name, matrix in vectors.items()}
     return chunks, vectors
