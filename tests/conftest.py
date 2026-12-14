@@ -6,6 +6,7 @@
 import pytest
 import yaml
 
+from chunkeval.core import progress
 from chunkeval.core.config import load_config
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.corpus.parsing import Piece, assemble_doc
@@ -58,6 +59,20 @@ def embedders():
     yield loaded
     for embedder in loaded.values():
         embedder.unload()
+
+
+@pytest.fixture
+def steps(monkeypatch):
+    """The progress steps a stage starts, as (name, total), in order: what the stage said it would count, as it said
+    it. The total in a tracker's record isn't that: it rises when the count passes it."""
+    started: list[tuple[str, int]] = []
+    start = progress.step
+
+    def recording(name, total):
+        started.append((name, total))
+        start(name, total)
+    monkeypatch.setattr(progress, "step", recording)
+    return started
 
 
 @pytest.fixture

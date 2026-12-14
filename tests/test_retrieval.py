@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from chunkeval.core.config import Secrets, load_config, load_secrets
+from chunkeval.core.progress import track
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.core.store import write_json, write_jsonl
 from chunkeval.corpus import indexing
@@ -244,6 +245,20 @@ def test_run_writes_every_retriever_and_scores_it(offline, tiny_doc):
     assert first["span_hit"].item() == 1.0
     assert {"question_type", "kind", "section", "n_evidence", "evidence_chars", "doc_id"} <= set(df.columns)
     assert df.loc[df["question_id"] == pairs[2].id, "n_evidence"].eq(2).all()
+
+
+def test_run_reports_one_step_per_embedder_search_not_the_baselines(offline, steps, tmp_path):
+    """The step counts the embedders' collection searches (2 here: one variant, two embedders), each when its file is
+    written; the oracle and random baselines are quick and not counted. A re-run has none."""
+    with track(offline, "retrieve", tmp_path / "retrieve.log") as tracker:
+        retrieve(offline)
+        assert tracker.record["done"] == 2
+        retrieve(offline)
+        assert tracker.record["done"] == 0
+        offline.embedding.models["qwen3_06b"].query_prompt = "Instruct: find the passage\nQuery:"
+        retrieve(offline)
+        assert tracker.record["done"] == 1                                         # only the redone embedder
+    assert steps == [("collections", 2), ("collections", 0), ("collections", 1)]
 
 
 def test_rerun_retrieves_only_what_changed(offline):

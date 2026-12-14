@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 import requests
 
-from chunkeval.core import config
+from chunkeval.core import config, progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.data_record import CheckFailed, DataChange
 from chunkeval.core.llm import ChatLLM, LLMOutputError, LLMResult, ollama_model_digest, unload_ollama_model
@@ -299,6 +299,8 @@ def critic_scores(pairs: list[QAPair], docs: dict[tuple[str, str], "CanonicalDoc
     per call and schema (a two-span pair's passage call adds needs_both). A request that failed
     (timeout, server down, a prompt over the context window) gives no record: nothing to cache, the
     next run asks it again.
+    Starts the stage's progress step, "critic requests", with the number of requests to ask over all its
+    batches (core/progress.py).
     Keeps the keep/drop decision OUT of this function (see `decide`).
     """
     records: dict[tuple[str, str], dict[str, Any]] = {}
@@ -313,6 +315,7 @@ def critic_scores(pairs: list[QAPair], docs: dict[tuple[str, str], "CanonicalDoc
                 todo[(call, criteria_for(call, qa.kind))].append((qa, messages, key))
     log.info("critic: %d of %d answers cached, %d to ask", len(records), 2 * len(pairs),
              sum(map(len, todo.values())))
+    progress.step("critic requests", sum(map(len, todo.values())))
 
     api_errors = 0
     for (call, names), items in todo.items():
@@ -335,7 +338,7 @@ def critic_scores(pairs: list[QAPair], docs: dict[tuple[str, str], "CanonicalDoc
 
         kind = "two_span" if TWO_SPAN_CRITERION in names else "single"
         llm.chat_many([messages for _, messages, _ in items], json_schema=critic_json_schema(call, kind),
-                      on_result=save)
+                      on_result=save, progress=True)
     return records, api_errors
 
 

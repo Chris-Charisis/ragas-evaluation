@@ -10,6 +10,7 @@ import pytest
 
 from chunkeval.core.config import Secrets
 from chunkeval.core.llm import ContextOverflowError, LLMOutputError, LLMResult
+from chunkeval.core.progress import advance, track
 from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 from chunkeval.evaluation import answering
 from chunkeval.evaluation.answering import (ABSTENTION_PHRASE, GOLD_PASSAGE, PROMPT_PATH, answer_cache_path,
@@ -87,8 +88,10 @@ class FakeGenerator:
     def __init__(self, respond):
         self.respond = respond
         self.asked: list[str] = []
+        self.progress_flags: list[bool] = []       # the `progress` of each chat_many call
 
-    def chat_many(self, batch, json_schema=None, concurrency=None, on_result=None):
+    def chat_many(self, batch, json_schema=None, concurrency=None, on_result=None, progress=False):
+        self.progress_flags.append(progress)
         results = []
         for i, messages in enumerate(batch):
             user = messages[-1]["content"]
@@ -99,6 +102,8 @@ class FakeGenerator:
                                 model=self.model)
             results.append(out)
             on_result(i, out)
+            if progress:                                   # as `ChatLLM.chat_many` does
+                advance()
         return results
 
 
@@ -174,6 +179,24 @@ def test_run_answers_every_setup_and_the_gold_passage(answers, tiny_doc):
     assert summary[GOLD_PASSAGE]["response_words_mean"] == 8.0           # the one answer, not the abstentions
     s = summary[VARIANT]
     assert s["answered"] + s["abstained"] == 3 and s["evidence_shown"] == sum(a.evidence_shown for a in retrieved)
+
+
+def test_the_stage_reports_one_step_of_answers_with_the_requests_to_ask(answers, steps, tmp_path):
+    """`ask` starts the step with the number of requests (one per question and setup that the cache lacks) and has
+    `chat_many` count each finished one; a re-run has none to ask."""
+    cfg, generator, pairs = answers
+    with track(cfg, "answer", tmp_path / "answer.log") as tracker:
+        answer(cfg)
+        assert tracker.record["done"] == 6 and generator.progress_flags == [True]
+        answer(cfg)                                                      # everything cached
+        assert tracker.record["done"] == 0 and generator.progress_flags == [True]     # no request, no call
+
+        cfg.llm.rag_generator.max_tokens = 256                           # another generator setting: all asked again
+        generator.respond = lambda user: ConnectionError("down")        # and none answered: failed ones count too
+        with pytest.raises(RuntimeError, match="no answer"):
+            answer(cfg)
+        assert tracker.record["done"] == 6
+    assert steps == [("answers", 6), ("answers", 0), ("answers", 6)]
 
 
 def test_rerun_asks_only_what_changed(answers):

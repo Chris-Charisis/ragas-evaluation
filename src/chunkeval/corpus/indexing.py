@@ -41,6 +41,7 @@ from weaviate.collections import Collection
 from weaviate.exceptions import UnexpectedStatusCodeError, WeaviateStartUpError
 from weaviate.util import generate_uuid5
 
+from chunkeval.core import progress
 from chunkeval.core.config import Secrets, collection_name
 from chunkeval.core.schema import Config
 from chunkeval.corpus.chunking.base import Chunk, load_chunks
@@ -260,6 +261,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
     """
     built = skipped = 0
     with connect(cfg, secrets.weaviate_api_key.get_secret_value()) as client:
+        progress.step("collections", len(corpora) * len(cfg.chunking.methods) * len(cfg.chunking.overlap))
         for corpus in corpora:
             for method in cfg.chunking.methods:
                 for overlap in cfg.chunking.overlap:
@@ -269,6 +271,8 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
                     name = collection_name(cfg, corpus, method, overlap)
                     if index_collection(client, name, chunks, vectors, source, recreate):
                         built += 1
+                        progress.advance()
                     else:
                         skipped += 1
+                        progress.advance(skipped=True)   # up to date: no work, so not a measure of the time left
     log.info("%d collections built, %d up to date", built, skipped)

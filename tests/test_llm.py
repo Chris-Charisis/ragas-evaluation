@@ -16,10 +16,12 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from chunkeval.core import llm as llm_module
 from chunkeval.core import store
 from chunkeval.core.config import Secrets, load_secrets
 from chunkeval.core.llm import (ChatLLM, ContextOverflowError, LLMOutputError, LLMResult, _native_url, _ollama_tag,
                            _parse_json, check_ollama, unload_ollama_model)
+from chunkeval.core.progress import step, track
 
 SECRETS = Secrets(openai_api_key="sk-test-not-real", ollama_base_url="http://localhost:11434/v1")
 SCHEMA = {
@@ -256,6 +258,46 @@ def test_chat_many_order_errors_and_callback(cfg):
     assert isinstance(results[2], LLMOutputError) and isinstance(results[4], RuntimeError)
     assert sorted(i for i, _ in seen) == [0, 1, 2, 3, 4]
     assert all(t is threading.main_thread() for _, t in seen)     # safe to append to a file there
+
+
+def failing_batch(fake):
+    """5 requests: the third is cut off at max_tokens (an unusable answer), the fifth fails like an API error."""
+    def respond(params):
+        i = int(params["messages"][0]["content"])
+        if i == 2:
+            return fake_response("cut", finish="length")
+        if i == 4:
+            return RuntimeError("API down")
+        return fake_response(f"answer {i}")
+    fake.respond = respond
+    return [[{"role": "user", "content": str(i)}] for i in range(5)]
+
+
+def test_chat_many_with_progress_counts_every_finished_request_failed_ones_included(cfg, tmp_path, monkeypatch):
+    llm = ChatLLM("rag_generator", cfg, SECRETS); fake = with_fake(llm)
+    batch = failing_batch(fake)
+    threads, counted_before = [], []
+    real = llm_module.advance
+    monkeypatch.setattr(llm_module, "advance", lambda n=1: (threads.append(threading.current_thread()), real(n)))
+    with track(cfg, "answer", tmp_path / "answer.log") as tracker:
+        step("answers", 5)
+        llm.chat_many(batch, progress=True,
+                      on_result=lambda i, r: counted_before.append(tracker.record["done"]))
+        assert (tracker.record["step"], tracker.record["done"], tracker.record["total"]) == ("answers", 5, 5)
+    assert sorted(counted_before) == [0, 1, 2, 3, 4]       # a request is counted after its own on_result
+    assert len(threads) == 5 and all(t is threading.main_thread() for t in threads)    # the stage's own thread
+
+
+def test_chat_many_counts_nothing_unless_asked(cfg, tmp_path):
+    """gen-qa asks one small batch per document: they are parts of its own step, not steps of their own."""
+    llm = ChatLLM("rag_generator", cfg, SECRETS); fake = with_fake(llm)
+    batch = failing_batch(fake)
+    with track(cfg, "gen-qa", tmp_path / "gen-qa.log") as tracker:
+        step("documents", 3)
+        llm.chat_many(batch)
+        llm.chat_many(batch, progress=False)
+        assert tracker.record["done"] == 0
+    llm.chat_many(batch, progress=True)                    # no stage tracked: nothing to count, nothing raised
 
 
 @pytest.mark.parametrize("share, warned", [(0.79, False), (0.8, True), (0.95, True)])

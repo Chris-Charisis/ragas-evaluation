@@ -1,10 +1,13 @@
 """Invariants of CanonicalDoc (see parsing.CanonicalDoc docstring)."""
 import re
+from dataclasses import replace
 
 import pytest
 
+from chunkeval.core.progress import track
 from chunkeval.core.schema import BodyRule
 from chunkeval.core.store import write_json
+from chunkeval.corpus import parsing
 from chunkeval.corpus.parsing import (Piece, assemble_doc, doc_id_clashes, ocr_helps, run, select_body,
                                       title_has_prefix, title_matches)
 from chunkeval.qa.generation import qa_paths
@@ -174,6 +177,30 @@ def test_doc_id_of_another_corpus_is_refused(corpora, other, named):
                                            rf"\S*/{re.escape(named)}\. Question ids"):
         run(cfg, None, corpora=["papers"])
     assert not (cfg.paths.data_dir / "parsed" / "papers").exists()
+
+
+def test_parse_reports_every_pdf_of_the_selected_corpora_after_the_limit(corpora, steps, tiny_doc, monkeypatch, tmp_path):
+    """The step counts the PDFs `run` will go through (`--limit` applied per corpus), each when it is cached, parsed
+    or failed; only the cached ones are `skipped` (no work, so no rate), a failed PDF was work. Docling is replaced;
+    paper_1 counts as cached, paper_2 fails."""
+    (corpora.paths.corpora["papers"] / "paper_2.pdf").write_bytes(b"")
+    (corpora.paths.corpora["reports"] / "report_2.pdf").write_bytes(b"")
+
+    def parse_pdf(pdf, corpus, cfg):
+        if pdf.stem == "paper_2":
+            raise ValueError("unreadable")
+        return replace(tiny_doc, doc_id=pdf.stem, corpus=corpus)
+    monkeypatch.setattr(parsing, "parse_pdf", parse_pdf)
+    monkeypatch.setattr(parsing, "_is_up_to_date", lambda out, corpus, cfg, pdf: pdf.stem == "paper_1")
+
+    with track(corpora, "parse", tmp_path / "parse.log") as tracker:
+        run(corpora, None, corpora=["papers", "reports"], limit=1)               # paper_1 (cached) and report_1
+        assert (tracker.record["done"], tracker.record["skipped"]) == (2, 1)
+        run(corpora, None, corpora=["papers", "reports"])                        # all 4: cached, failed, 2 parsed
+        assert (tracker.record["done"], tracker.record["skipped"]) == (4, 1)     # the failed PDF was work
+        run(corpora, None, corpora=["reports"])
+        assert (tracker.record["done"], tracker.record["skipped"]) == (2, 0)     # only the selected corpus
+    assert steps == [("documents", 2), ("documents", 4), ("documents", 2)]
 
 
 def test_block_and_section_offsets_within_text():

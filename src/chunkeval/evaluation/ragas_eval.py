@@ -120,6 +120,7 @@ from ragas.metrics._faithfulness import NLIStatementInput, NLIStatementOutput, S
 from ragas.prompt import PydanticPrompt
 from ragas.run_config import RunConfig
 
+from chunkeval.core import progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.llm import ollama_model_digest, unload_ollama_model
 from chunkeval.core.schema import Config
@@ -314,7 +315,8 @@ class Judge(CachedJudge):
     `on_record` as soon as it arrives.
 
     A call without a result gives None: an API error (counted in `api_errors`) or a call not started
-    because the new spend reached ragas.max_cost_usd (`over_budget`)."""
+    because the new spend reached ragas.max_cost_usd (`over_budget`). Each call that ends, with a result, an
+    unusable output or an API error, counts in the stage's progress (core/progress.py); one not started doesn't."""
 
     def __init__(self, cfg: Config, secrets: Secrets, cache: dict[str, Record], settings: dict[str, Any],
                  on_record: Callable[[Record], None]) -> None:
@@ -358,6 +360,7 @@ class Judge(CachedJudge):
                 self.api_errors += 1
                 self.spent += self.cost(usage)          # a fix-up request may have gone through
                 log.warning("judge: %s call failed: %s", kind, e)
+                progress.advance()
                 return None
             record.update(model=usage.model, requests=usage.requests, input_tokens=usage.input_tokens,
                           cached_tokens=usage.cached_tokens, output_tokens=usage.output_tokens,
@@ -366,6 +369,7 @@ class Judge(CachedJudge):
             self.cache[key] = record
             self.on_record(record)
             self.asked += 1
+            progress.advance()
             if self.asked % 200 == 0:
                 log.info("judge: %d calls, $%.2f so far", self.asked, self.spent)
             return record
@@ -837,6 +841,9 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
     # 3. Ask what is missing; then every row's records, the in-scope ones complete.
     new: list[Record] = []
     if estimator.missing:
+        # The estimate's call count: the NLI calls depend on the answers, so the real count can differ.
+        progress.step("judge calls", cost["calls"])
+
         def save(record: Record) -> None:
             append_jsonl(cache_path, record)
             new.append(record)

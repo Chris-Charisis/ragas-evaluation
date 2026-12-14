@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from chunkeval.core import progress
 from chunkeval.core.config import Secrets, collection_name
 from chunkeval.core.schema import Config
 from chunkeval.core.store import read_jsonl, write_json, write_jsonl
@@ -411,6 +412,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str])
                 written += 1
                 log.debug("%s %s/%s: %d questions", retriever, corpus, variant, len(pairs))
 
+    progress.step("collections", len(jobs))             # the embedders' searches; the baselines are quick
     if jobs:
         with indexing.connect(cfg, secrets.weaviate_api_key.get_secret_value()) as client:
             for embedder in embedders:
@@ -428,6 +430,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str])
                             for i, qa in enumerate(pairs)}
                     write_hits(path, hits, expected)
                     written += 1
+                    progress.advance()
                     log.debug("%s %s: %d questions", embedder, name, len(pairs))
                 log.info("%s: %d collection(s) searched (%s, top %d) in %.1fs", embedder, len(mine), r.mode,
                          r.k_max, time.monotonic() - start)

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from chunkeval.core.llm import ContextOverflowError, LLMOutputError, LLMResult
+from chunkeval.core.progress import advance, track
 from chunkeval.core.store import read_jsonl, run_dir, write_json, write_jsonl
 from chunkeval.qa import filtering
 from chunkeval.qa.filtering import (CRITERIA, CRITIC_PROMPT_PATH, build_critic_messages, critic_json_schema,
@@ -233,8 +234,10 @@ class FakeCritic:
     def __init__(self, respond):
         self.respond = respond
         self.calls: list[tuple[str, str]] = []
+        self.progress_flags: list[bool] = []       # the `progress` of each chat_many call
 
-    def chat_many(self, batch, json_schema=None, concurrency=None, on_result=None):
+    def chat_many(self, batch, json_schema=None, concurrency=None, on_result=None, progress=False):
+        self.progress_flags.append(progress)
         call = "question" if "unresolved_references" in json_schema["properties"] else "passage"
         results = []
         for i, messages in enumerate(batch):
@@ -245,6 +248,8 @@ class FakeCritic:
                 out = LLMResult(json.dumps(out), out, prompt_tokens=100, completion_tokens=20, model=self.model)
             results.append(out)
             on_result(i, out)
+            if progress:                                   # as `ChatLLM.chat_many` does
+                advance()
         return results
 
 
@@ -337,6 +342,20 @@ def test_run(stage):
     assert summary["kept_kinds"] == {"single": 1, "two_span": 1}
     assert summary["critic_scores"]["specificity"] == {"scored": 4, "mean": 4.25, "below_min": 1}
     assert summary["critic_scores"]["needs_both"]["scored"] == 1
+
+
+def test_the_critic_step_counts_every_request_over_all_its_batches(stage, steps, tmp_path):
+    """`critic_scores` starts one step with the number of requests it has to ask (8: two calls for each of the
+    4 pairs that passed the checks), across the batches it asks them in, and each batch counts its requests."""
+    cfg, critic, _ = stage
+    with track(cfg, "filter-qa", tmp_path / "filter-qa.log") as tracker:
+        run(cfg, None, corpora=["papers"])
+        assert tracker.record["done"] == 8
+        assert len(critic.progress_flags) > 1 and all(critic.progress_flags)
+        critic.calls.clear()
+        run(cfg, None, corpora=["papers"])                                 # all cached: nothing to ask
+        assert tracker.record["done"] == 0 and critic.calls == []
+    assert steps == [("critic requests", 8), ("critic requests", 0)]
 
 
 def test_run_labelling_sample(stage):

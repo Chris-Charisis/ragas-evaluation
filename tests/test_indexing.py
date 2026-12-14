@@ -4,6 +4,7 @@ Offline tests cover what needs no server: the property schema, --limit, provenan
 tests run against the local Weaviate (`docker compose up -d`) on tiny fake data (vectors from a
 hash, no GPU), and only create and delete collections named *_pytest, never the real *_v2 ones.
 """
+import contextlib
 import dataclasses
 import json
 import zlib
@@ -13,7 +14,8 @@ import pytest
 from weaviate.classes.config import DataType, VectorDistances
 from weaviate.classes.query import Filter
 
-from chunkeval.core.config import collection_name, load_config, load_secrets
+from chunkeval.core.config import Secrets, collection_name, load_config, load_secrets
+from chunkeval.core.progress import track
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.core.store import write_jsonl
 from chunkeval.corpus import indexing
@@ -113,6 +115,20 @@ def test_provenance_tracks_chunks_vectors_and_limit(stage):
 
     stage.embedding.models["qwen3_06b"].revision = "0" * 40      # a newer pinned commit of the model
     assert provenance(stage, "papers", VARIANT, chunks, None)["vectors"] != base["vectors"]
+
+
+def test_run_reports_every_collection_built_or_skipped(stage, steps, monkeypatch, tmp_path):
+    """The step counts corpora x methods x overlaps, a collection when it is built or found up to date. No
+    server: `connect` and `index_collection` are replaced (the built-or-skipped answer is theirs)."""
+    stage.chunking.overlap = [True, False]
+    write_variant(stage, make_chunks("sentence_no_overlap"), "sentence_no_overlap")
+    answers = iter([True, False])
+    monkeypatch.setattr(indexing, "connect", lambda cfg, key: contextlib.nullcontext(object()))
+    monkeypatch.setattr(indexing, "index_collection", lambda *args: next(answers))
+    with track(stage, "index", tmp_path / "index.log") as tracker:
+        run(stage, Secrets(weaviate_api_key="key"), corpora=["papers"])
+    assert steps == [("collections", 2)] and tracker.record["done"] == 2
+    assert tracker.record["skipped"] == 1                       # the one that was up to date needed no work
 
 
 # --- against the local Weaviate --------------------------------------------------------------------

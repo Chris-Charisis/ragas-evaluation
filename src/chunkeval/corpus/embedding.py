@@ -51,7 +51,7 @@ from pathlib import Path
 import numpy as np
 import requests
 
-from chunkeval.core import config
+from chunkeval.core import config, progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.data_record import DataChange
 from chunkeval.core.schema import Config
@@ -409,10 +409,14 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str])
     if missing:
         raise FileNotFoundError(f"{len(missing)} chunk files missing, run `chunkeval chunk` first: {missing}")
 
+    # Every embedder's files first, so the progress has its total before the first model loads.
+    todos = {name: [(path, cache_path(cfg, name, corpus, variant)) for corpus, variant, path in files
+                    if not is_cached(cache_path(cfg, name, corpus, variant), path, specs[name])]
+             for name in embedders}
+    progress.step("chunk files", sum(map(len, todos.values())))
     for name in embedders:
         spec = specs[name]
-        todo = [(path, cache_path(cfg, name, corpus, variant)) for corpus, variant, path in files
-                if not is_cached(cache_path(cfg, name, corpus, variant), path, spec)]
+        todo = todos[name]
         if not todo:
             log.info("%s: all %d chunk files already embedded, model not loaded", name, len(files))
             continue
@@ -421,6 +425,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], embedders: list[str])
         with Embedder(spec) as embedder:
             for chunks_path, npy_path in todo:
                 embed_chunk_file(chunks_path, embedder, npy_path, cfg.embedding.batch_size)
+                progress.advance()
 
 
 # ---------------------------------------------------------------------------------------------

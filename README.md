@@ -76,7 +76,7 @@ On a `data/` built before [the data folder's guard](docs/development.md#the-guar
 - **`--accept-config`** on every stage except `remove-corpus`: go ahead although the config differs from the one this `run_id` recorded (the old record is kept in `runs/<id>/config_history/`), or, on `parse`, `chunk`, `embed` and `filter-qa`, from the settings that built the output in the data folder ([the guard](docs/development.md#the-guard-on-the-data-folder)).
 - **`--recreate`** on `index`: delete and rebuild the selected collections even when they exist (see [Index](docs/corpus.md#index-index)). On `gen-qa`: delete the Q-A records of the selected corpora, and generate them again; the other corpora's records stay (see [Q-A generation](docs/qa.md#q-a-generation-gen-qa)).
 
-Every stage logs to the console and to `runs/<id>/logs/`, saves the config it used to `runs/<id>/config.yaml`, and stops in the first second on a config error, a missing secret or a changed config ([what the CLI does around a stage](docs/development.md#the-cli)).
+Every stage logs to the console and to `runs/<id>/logs/`, reports its progress to `runs/<id>/stages/`, saves the config it used to `runs/<id>/config.yaml`, and stops in the first second on a config error, a missing secret or a changed config ([what the CLI does around a stage](docs/development.md#the-cli)).
 
 ## Key decisions
 

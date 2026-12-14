@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, get_args
 import numpy as np
 from rapidfuzz import fuzz
 
+from chunkeval.core import progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.llm import ChatLLM, LLMOutputError, LLMResult, ollama_model_digest
 from chunkeval.core.prompts import load_sections
@@ -755,6 +756,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
         else:
             append_jsonl(paths["dropped"], outcome)
 
+    progress.step("documents", sum(len(corpus_docs) for corpus_docs in docs.values()))
     for corpus, corpus_docs in docs.items():
         stored[corpus] = settings
         for i, doc in enumerate(corpus_docs, start=1):
@@ -767,6 +769,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
             pairs = sum(isinstance(o, QAPair) for o in outcomes)
             log.info("%s [%d/%d] %s: %d units asked, %d pairs", corpus, i, len(corpus_docs), doc.doc_id,
                      len(outcomes), pairs)
+            progress.advance(skipped=not outcomes)      # nothing asked: all its units were in the records already
 
     summary = summarize(paths)
     for corpus, s in summary.items():

@@ -13,6 +13,7 @@ src/chunkeval/
 │   ├── data_record.py  what built a stage's output in the data folder, and the guard on it (`parse`, `chunk`, `embed`, `filter-qa`)
 │   ├── store.py        JSONL / Parquet persistence, resumable appends, run folders
 │   ├── lock.py         the file lock on runs/.lock: one stage at a time
+│   ├── progress.py     what a running stage reports: runs/<run_id>/stages/<stage>.json
 │   ├── llm.py          one chat client for every LLM role (Ollama or OpenAI)
 │   └── prompts.py      prompts/*.md split into checked `## <name>` sections
 ├── corpus/             stages 1–3: PDFs → indexed chunks
@@ -49,7 +50,7 @@ src/chunkeval/
 **What the CLI does around every stage,** so stage code doesn't have to:
 1. It validates the config and checks this stage's secrets, so a problem stops the run in the first second.
 2. **It takes the lock,** so only one stage runs at a time. A second stage is refused at once, before it writes anything ([details](#one-stage-at-a-time)).
-3. It logs to the console and to `runs/<run_id>/logs/<stage>_<timestamp>.log`.
+3. It logs to the console and to `runs/<run_id>/logs/<stage>_<timestamp>.log`, and from right after the log file opens it keeps the stage's [progress file](#progress), `runs/<run_id>/stages/<stage>.json`, with how the stage ended (also when a guard refuses it).
 4. **It checks two guards, writing nothing:** [the guard on a run's config](#the-guard-on-a-runs-config) and, for `parse`, `chunk`, `embed` and `filter-qa`, [the guard on the data folder](#the-guard-on-the-data-folder). When either objects, the stage is refused with one message that names both, and one `--accept-config` clears both.
 5. Only then it saves the resolved config to `runs/<run_id>/config.yaml`, the record of what the run used, so a refused stage leaves no record behind. Paths under the repo are written relative to it, so the record still holds after the repo moves.
 6. **For stages with local LLM roles** (`gen-qa`, `filter-qa`, `answer`): it runs `check_ollama` on the stage's own models first (another stage's model is neither loaded nor needed), then unloads them afterwards, even if the stage fails. `runs/<run_id>/ollama_models.jsonl` keeps the latest check of every model the run's stages used.
@@ -68,10 +69,56 @@ src/chunkeval/
 
 Two stages at once would compete for the one GPU and write to the same files, so `cli.main` takes a file lock (`core/lock.py`) and holds it until everything it does for the stage is over, the unloading of the Ollama models included: the GPU is free only after that.
 - **One lock for the runs folder:** `<runs_dir>/.lock`, so it covers every `run_id` under it. Every command takes it, also `report`, `export-ragas`, `remove-corpus` and `eval --dry-run`: each reads or writes files another stage may be changing. There is no option to skip it.
-- **It never waits.** A second stage exits at once with code 1, no traceback, and names the stage that runs, its `run_id`, its start time and its process number. Wait for that stage to end, or stop it with Ctrl+C in its own terminal.
-- **A refused stage writes nothing:** no run folder, no log file, no change to the run's `config.yaml` or `config_history/`, also with `--accept-config`. The refusal goes to the console only. The lock comes after the config, the secrets and the options are checked, and before anything is written.
+- **It doesn't wait for a stage to end.** A second stage exits at once with code 1, no traceback, and names the stage that runs, its `run_id`, its start time and its process number. Wait for that stage to end, or stop it with Ctrl+C in its own terminal. The one pause: when the lock is taken, `stage_lock` tries once more after 0.05 s before it refuses, whatever the file holds. A reader's `lock.probe` holds the lock for an instant, and the file can't tell that from a stage: after a kill it still holds the dead stage's details, and a stage that has just taken the lock hasn't written its own yet. A real refusal therefore takes 0.05 s longer.
+- **A refused stage writes nothing:** no run folder, no log file, no progress file (the running stage's stays as it is), no change to the run's `config.yaml` or `config_history/`, also with `--accept-config`. The refusal goes to the console only. The lock comes after the config, the secrets and the options are checked, and before anything is written.
 - **The OS releases it** (`fcntl.flock`) when the process ends, on a kill too, so there's never a stale lock to delete. Success, failure, Ctrl+C and the config guard's refusal all release it.
 - **The file is for the message only.** While a stage runs it holds one JSON object, `{"stage", "run_id", "pid", "started"}`, and it is emptied before the lock is released. It is never deleted: a locked file that is deleted lets two processes each lock a different file of the same name. The lock alone decides: what a killed stage left behind is overwritten, and a file that is empty, half written or not that object while the lock is held gives the same refusal, only without the name.
+- **Reading who holds it:** `lock.probe(cfg)` returns `(held, details)`: `(False, None)` when nobody holds it (also without a lock file, which it never creates), `(True, details)` for a stage that wrote its details, `(True, None)` for a held lock whose details can't be read. It opens the file read-only and takes a shared lock for an instant. [`progress.read`](#progress) uses it.
+
+### Progress
+
+A stage reports how far it is, so the UI and `chunkeval status` can show it and the time left, and so the command line isn't silent for hours (`answer` once logged nothing for 2h36m). `core/progress.py` does it with two calls, in the stage's own thread:
+```python
+from chunkeval.core import progress
+
+progress.step("answers", len(todo))     # a new step: what is counted (a short plural noun), and how many
+for item in todo:
+    ...
+    progress.advance()                  # one more; advance(n) for n
+    progress.advance(skipped=True)      # one that needed no work: cached, up to date, nothing left to ask
+```
+Both do nothing when no stage is tracked, so a stage function called directly (a test, a notebook) is unchanged, and no stage's `run` takes a parameter for it. Only `cli.run_stage` tracks a stage (`progress.track`), from right after the log file opens, for every command.
+
+**The file** `runs/<run_id>/stages/<stage>.json`, one JSON object, written atomically, replaced by each new invocation of the stage:
+- `stage`, `run_id`, `pid`;
+- `status`: `running`, `done`, `failed` (an exception, or `CheckFailed`; `error` is `"<ExceptionType>: <message>"` and the traceback stays in the log), `stopped` (Ctrl+C, also during the guard check) or `refused` (a guard objected and there was no `--accept-config`; `error` is the refusal text);
+- `started`, `updated`, `ended`: local time to the second, like the lock's `started`; `ended` is null while running;
+- `log`: the absolute path of this invocation's log file;
+- `step`, `done`, `skipped`, `total`, `step_started`: the current step (`null`, 0, 0, 0, `null` before the first one). A count past its total raises the total, since a total can be an estimate. **`skipped` is how many of the `done` units needed no work** (a PDF already parsed, a document with nothing left to ask, a collection already up to date). They count in `done`, so the bar is true, but a resumed stage gets through them in almost no time, so they must stay out of the rate. **A reader that estimates the time left uses** `(now - step_started) / (done - skipped) * (total - done)`, and says it isn't known yet while `done == skipped`. Without it a resumed `gen-qa` with 100 of 150 documents done would announce 2 minutes where about 96 remain;
+- `error`: null, or the text above.
+
+**How often:** the start, a new step (which replaces the counts of the one before) and the end are written at once. A count reaches the file within a second (`progress.WRITE_EVERY`), and the file is written at most once in that time: `advance` writes when the last write is that old, and otherwise a small daemon thread of the tracker writes the held-back count when the second is up, also when no further `advance` comes (a stage that goes on to eval's cosines or filter-qa's de-duplication after its last unit, or a resumed one that advances 100 finished documents in a third of a second). The stage never waits for it: the thread only counts down, and the stage at most waits for a write in progress, a few hundred bytes. The thread is woken and joined when the stage ends, however it ends. About every 5 minutes (`progress.LOG_EVERY`) `advance` also logs `answer: answers 1234/5000 (25%), 12m34s in this step, ~37m42s left`, with the same time left as above, or `time left not known yet` until a unit with work is done. A file that can't be written, because the disk is full or the `stages/` folder can't be made, is one warning in the log, and the stage goes on.
+
+**Reading it:** `progress.read(cfg, stage)` returns the record, or `None` when there is none. It only reads, and it doesn't believe `running` on its own: a killed stage can't write that it died, so a `running` record counts only while the lock is held and its details name the record's pid (a held lock with unreadable details counts as held). Otherwise it returns the record as `stopped`, with the error "the process ended without recording why (killed, out of memory, or the machine stopped)". That also covers a `running` file left behind while another stage holds the lock now. A stage that ends normally between the read of its file and the test of the lock has written its end first, so when the lock isn't the record's, `read` reads the file once more and judges what it finds now (a stage that ended is `done`, not `stopped`).
+
+**What each stage counts:**
+
+| Stage | Step | Total | One unit |
+|---|---|---|---|
+| `parse` | documents | the PDFs of the selected corpora, after `--limit` | a PDF; cached ones are `skipped`, a failed one is work |
+| `gen-qa` | documents | the documents of the selected corpora | a document; one where nothing was asked is `skipped` |
+| `embed` | chunk files | the files that need embedding, over every selected embedder | a file |
+| `index` | collections | corpora × methods × overlaps | a collection; up to date ones are `skipped` |
+| `retrieve` | collections | the embedders' searches (the baselines are quick and not counted) | a search |
+| `filter-qa` | critic requests | the critic requests to ask, over all its batches | a finished request |
+| `answer` | answers | the generator requests to ask | a finished request |
+| `eval` | judge calls | the estimate's call count (an estimate: the NLI calls depend on the answers) | a call that ended, with a result, an unusable output or an API error; a call the cap refused doesn't count |
+
+**Adding it to a new loop:**
+1. Call `progress.step(name, total)` once the total is known and before the first unit of work, after the stage's early checks, so a refused stage doesn't start a step. Compute the total from what the stage will really do (the todo list), not from what exists.
+2. Call `progress.advance()` once per unit, in the stage's own thread, after the unit's work, on every path through the loop (a `continue` that skips the unit still counts it, when the total includes it). A unit that needed no work (it was cached or up to date) is `progress.advance(skipped=True)`: it counts as done, but stays out of the time left. A unit that failed was work.
+3. For LLM requests, don't call it yourself: pass `progress=True` to `ChatLLM.chat_many`, which counts each finished request (failed ones too) after `on_result`. The default is `False`, so a batch that is only a part of a step (`gen-qa` asks one per document) doesn't count.
+4. Don't split or re-batch a call to get finer progress when its batch composition can change the result: the embeddings of the finished study must stay identical.
 
 ### The guard on a run's config
 

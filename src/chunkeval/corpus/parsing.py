@@ -40,7 +40,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from chunkeval.core import data_record
+from chunkeval.core import data_record, progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.schema import REPO_ROOT, BodyRule, Config
 from chunkeval.core.store import write_json, write_jsonl
@@ -823,6 +823,7 @@ def parse_corpus(corpus: str, cfg: Config, limit: int | None = None) -> list[Pat
         if _is_up_to_date(out, corpus, cfg, pdf):
             paths.append(out)
             cached += 1
+            progress.advance(skipped=True)           # no work: the time left is judged on the PDFs Docling reads
             continue
         log.info("[%d/%d] parsing %s", i, len(pdfs), pdf.name)
         try:
@@ -830,8 +831,10 @@ def parse_corpus(corpus: str, cfg: Config, limit: int | None = None) -> list[Pat
         except Exception as e:       # Ctrl+C (KeyboardInterrupt) still stops the loop
             log.exception("%s: parsing failed", pdf.name)
             failures.append({"pdf": pdf.name, "error": f"{type(e).__name__}: {e}"})
+            progress.advance()
             continue
         paths.append(out)
+        progress.advance()
 
     write_jsonl(out_dir / "_failures.jsonl", failures)
     log.info("%s: %d parsed, %d up to date, %d failed", corpus, len(paths) - cached, cached, len(failures))
@@ -950,6 +953,12 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
         raise RuntimeError(f"{len(clashes)} doc id(s) already used by another corpus: {'; '.join(clashes[:5])}"
                            f"{'; ...' if len(clashes) > 5 else ''}. Question ids are <doc_id>:<unit_id>, without "
                            f"the corpus, so give the new corpus's files their own prefix (docs/rerun.md, 6B)")
+    total = 0                                  # the PDFs `parse_corpus` will go through (a missing folder fails there)
+    for corpus in corpora:
+        folder = cfg.paths.corpora[corpus]
+        found = sum(p.suffix.lower() == ".pdf" for p in folder.iterdir()) if folder.is_dir() else 0
+        total += found if limit is None else min(found, limit)
+    progress.step("documents", total)
     for corpus in corpora:
         paths = parse_corpus(corpus, cfg, limit=limit)
         log.info("%s: %d documents parsed into %s", corpus, len(paths), cfg.paths.data_dir / "parsed" / corpus)

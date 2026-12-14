@@ -8,7 +8,7 @@ Layout produced (see docs/):
   data/parsed/<corpus>/<doc_id>.json
   data/chunks/<corpus>/<method>_<ovl>.jsonl
   data/qa/{raw,filtered,rejected}.jsonl
-  runs/<run_id>/{retrieval,answers,ragas,report}/...
+  runs/<run_id>/{retrieval,answers,ragas,report,stages}/...   (stages/<stage>.json: core/progress.py)
 """
 from __future__ import annotations
 

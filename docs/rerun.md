@@ -493,6 +493,7 @@ uv run chunkeval report
 | The question set | `data/qa/filtered.jsonl` (rejected: `data/qa/rejected.jsonl`) |
 | The corpus audit | `runs/<run_id>/audit.txt`, `audit.json` |
 | Logs | `runs/<run_id>/logs/<stage>_<timestamp>.log` |
+| Progress of each stage (status, done/total, times, error) | `runs/<run_id>/stages/<stage>.json` ([details](development.md#progress)) |
 
 To bring a run back to the source machine, copy `runs/<run_id>/` and `data/qa/` (both git-ignored):
 

@@ -12,7 +12,8 @@ What every stage gets from here, so stage code doesn't repeat it:
   2. the lock on <runs_dir>/.lock (core/lock.py), so only one stage runs at a time: a second one is
      refused at once, with the name of the one that runs, before it writes anything. Held until the
      stage and the unloading of its models are over, for every command;
-  3. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log;
+  3. logging to the console and to runs/<run_id>/logs/<stage>_<timestamp>.log, and the stage's progress and how it
+     ended in runs/<run_id>/stages/<stage>.json (core/progress.py), from right after the log file opens;
   4. two guards, both checked before anything is written, and cleared together by --accept-config. One refusal
      names every change, so nobody accepts a replacement they weren't shown (exit code 1, no traceback):
        - the run's: a setting that can change a result differs from what the run recorded before
@@ -42,7 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable
 
-from chunkeval.core import config, data_record
+from chunkeval.core import config, data_record, progress
 from chunkeval.core.lock import StageRunning, stage_lock
 from chunkeval.core.schema import Config
 from chunkeval.core.store import run_dir
@@ -240,12 +241,7 @@ def close_log_file(handler: logging.FileHandler) -> None:
 
 
 def _elapsed(start: float) -> str:
-    seconds = time.monotonic() - start
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    minutes, seconds = divmod(round(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}h{minutes:02d}m{seconds:02d}s" if hours else f"{minutes}m{seconds:02d}s"
+    return progress.format_duration(time.monotonic() - start)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -289,65 +285,74 @@ def run_stage(args: argparse.Namespace, stage: Stage, cfg: Config, secrets: conf
               options: dict[str, Any], functions: list[Callable[..., None]],
               guard: Callable[..., list[data_record.DataChange]] | None = None) -> None:
     """Steps 3.–7.: what `main` does for a stage once it holds the lock."""
-    # 3.–5. Keep a log file. Check both guards, writing nothing: what the run recorded, and what built the
+    # 3.–5. Keep a log file, and track the stage from here on (runs/<run_id>/stages/<stage>.json): every way
+    # out below says how it ended. Check both guards, writing nothing else: what the run recorded, and what built the
     # output in the data folder. Refused, before any work, when either differs and there is no
     # --accept-config (the refusal is in the log too, and names both). Only then record what this run used,
     # so a refused new experiment leaves no config.yaml behind, which would make the run's guard refuse the
     # corrected config, the one with a data folder of its own.
     file_handler = add_log_file(cfg, args.command)
-    try:
-        run_diff = config.check_config(cfg) if stage.saves_config else None
-        data = guard(cfg, secrets, **options) if guard else []
-        refusal = refusal_text(cfg, args.command, run_diff, data)
-    except data_record.CheckFailed as e:
-        log.error("%s", e)
-        close_log_file(file_handler)
-        raise SystemExit(1) from None
-    except KeyboardInterrupt:
-        log.warning("stage %s interrupted while checking the settings", args.command)
-        close_log_file(file_handler)
-        raise SystemExit(130) from None
-    except Exception:
-        log.exception("stage %s: the check of the settings failed", args.command)
-        close_log_file(file_handler)
-        raise SystemExit(1) from None
-    if refusal and not args.accept_config:
-        log.error("%s", refusal)
-        close_log_file(file_handler)
-        raise SystemExit(1)
-    data_record.warn_accepted(data)
-    saved = (config.write_config(cfg, run_diff) if stage.saves_config
-             else "(not saved: no part of a run)")
-    log.info("stage %s | run_id %s | options %s | config saved to %s",
-             args.command, cfg.run_id, options, saved)
+    with progress.track(cfg, args.command, file_handler.baseFilename) as tracker:
+        try:
+            run_diff = config.check_config(cfg) if stage.saves_config else None
+            data = guard(cfg, secrets, **options) if guard else []
+            refusal = refusal_text(cfg, args.command, run_diff, data)
+        except data_record.CheckFailed as e:
+            log.error("%s", e)
+            tracker.end("failed", progress.error_text(e))
+            close_log_file(file_handler)
+            raise SystemExit(1) from None
+        except KeyboardInterrupt:
+            log.warning("stage %s interrupted while checking the settings", args.command)
+            tracker.end("stopped")
+            close_log_file(file_handler)
+            raise SystemExit(130) from None
+        except Exception as e:
+            log.exception("stage %s: the check of the settings failed", args.command)
+            tracker.end("failed", progress.error_text(e))
+            close_log_file(file_handler)
+            raise SystemExit(1) from None
+        if refusal and not args.accept_config:
+            log.error("%s", refusal)
+            tracker.end("refused", refusal)
+            close_log_file(file_handler)
+            raise SystemExit(1)
+        data_record.warn_accepted(data)
+        saved = (config.write_config(cfg, run_diff) if stage.saves_config
+                 else "(not saved: no part of a run)")
+        log.info("stage %s | run_id %s | options %s | config saved to %s",
+                 args.command, cfg.run_id, options, saved)
 
-    # 6.–7. Preflight, run, always free the GPU.
-    models = ollama_models(args.command, cfg)
-    start = time.monotonic()
-    try:
-        if models:
-            from chunkeval.core.llm import check_ollama
-            check_ollama(cfg, secrets.ollama_base_url, config.STAGE_LLM_ROLES[args.command])
-        for function in functions:
-            function(cfg, secrets, **options)
-    except KeyboardInterrupt:
-        log.warning("stage %s interrupted after %s", args.command, _elapsed(start))
-        raise SystemExit(130) from None        # the usual exit code for Ctrl+C
-    except Exception:
-        # The traceback goes to the console AND the log file, once; then a plain exit code 1.
-        log.exception("stage %s failed after %s", args.command, _elapsed(start))
-        raise SystemExit(1) from None
-    else:
-        log.info("stage %s done in %s", args.command, _elapsed(start))
-    finally:
-        if models:
-            from chunkeval.core.llm import unload_ollama_model
-            for model in models:
-                try:
-                    unload_ollama_model(secrets.ollama_base_url, model)
-                except Exception as e:         # never hide the stage's own error behind this one
-                    log.warning("could not unload %s: %s", model, e)
-        close_log_file(file_handler)
+        # 6.–7. Preflight, run, always free the GPU.
+        models = ollama_models(args.command, cfg)
+        start = time.monotonic()
+        try:
+            if models:
+                from chunkeval.core.llm import check_ollama
+                check_ollama(cfg, secrets.ollama_base_url, config.STAGE_LLM_ROLES[args.command])
+            for function in functions:
+                function(cfg, secrets, **options)
+        except KeyboardInterrupt:
+            log.warning("stage %s interrupted after %s", args.command, _elapsed(start))
+            tracker.end("stopped")
+            raise SystemExit(130) from None        # the usual exit code for Ctrl+C
+        except Exception as e:
+            # The traceback goes to the console AND the log file, once; then a plain exit code 1.
+            log.exception("stage %s failed after %s", args.command, _elapsed(start))
+            tracker.end("failed", progress.error_text(e))
+            raise SystemExit(1) from None
+        else:
+            log.info("stage %s done in %s", args.command, _elapsed(start))
+            tracker.end("done")
+        finally:
+            if models:
+                from chunkeval.core.llm import unload_ollama_model
+                for model in models:
+                    try:
+                        unload_ollama_model(secrets.ollama_base_url, model)
+                    except Exception as e:         # never hide the stage's own error behind this one
+                        log.warning("could not unload %s: %s", model, e)
+            close_log_file(file_handler)
 
 
 if __name__ == "__main__":

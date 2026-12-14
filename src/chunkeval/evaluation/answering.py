@@ -59,6 +59,7 @@ from pathlib import Path
 from string import Template
 from typing import TYPE_CHECKING, Any, Callable
 
+from chunkeval.core import progress
 from chunkeval.core.config import Secrets
 from chunkeval.core.llm import ChatLLM, LLMOutputError, LLMResult, ollama_model_digest
 from chunkeval.core.prompts import load_sections
@@ -280,6 +281,7 @@ def ask(todo: dict[str, tuple[str, str, list[dict[str, str]]]], llm: ChatLLM,
     "prompt_tokens", "completion_tokens"}. Each goes to `on_record` as soon as it arrives, so a crash
     loses only the requests in flight. A request that failed (timeout, server down, a prompt over
     the context window) gives no record: nothing to cache, the next run asks it again.
+    Starts the stage's progress step, "answers", with the number of requests (core/progress.py).
     """
     keys = list(todo)
     records: dict[str, dict[str, Any]] = {}
@@ -302,8 +304,9 @@ def ask(todo: dict[str, tuple[str, str, list[dict[str, str]]]], llm: ChatLLM,
         if on_record is not None:
             on_record(record)
 
+    progress.step("answers", len(keys))
     if keys:
-        llm.chat_many([todo[key][2] for key in keys], on_result=save)
+        llm.chat_many([todo[key][2] for key in keys], on_result=save, progress=True)
     return records, api_errors
 
 

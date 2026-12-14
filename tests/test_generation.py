@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from chunkeval.core.llm import ContextOverflowError, LLMOutputError, LLMResult
+from chunkeval.core.progress import track
 from chunkeval.core.schema import QA as QAConfig
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.core.store import read_jsonl, run_dir, write_json, write_jsonl
@@ -465,6 +466,21 @@ def test_run_writes_and_resumes(stage):
     run(cfg, None, corpora=["papers"])
     assert len(llm.calls) == 1 and paths["raw"].read_text(encoding="utf-8").splitlines() != []
     assert sorted(r["id"] for r in records(paths["raw"])) == sorted(r["id"] for r in pairs)
+
+
+def test_run_reports_one_step_of_documents(two_corpora, steps, tmp_path):
+    """One step over the documents of every selected corpus, a document counted when its units are done, also when
+    everything of it is in the records already, which is then `skipped` (nothing asked, so no rate). Its
+    `chat_many` batches (one per document) are not counted by
+    themselves: `FakeLLM.chat_many` takes no `progress` argument, so passing it would fail."""
+    cfg, llm, paths = two_corpora
+    with track(cfg, "gen-qa", tmp_path / "gen-qa.log") as tracker:
+        run(cfg, None, corpora=["papers", "reports"])
+        assert (tracker.record["done"], tracker.record["skipped"]) == (2, 0)
+        llm.calls.clear()
+        run(cfg, None, corpora=["reports"])
+        assert llm.calls == [] and (tracker.record["done"], tracker.record["skipped"]) == (1, 1)
+    assert steps == [("documents", 2), ("documents", 1)]
 
 
 def test_run_saves_drops_but_not_api_errors(stage):

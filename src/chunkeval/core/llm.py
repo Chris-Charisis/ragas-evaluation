@@ -25,6 +25,7 @@ from openai import OpenAI
 import requests
 
 from chunkeval.core.config import Secrets
+from chunkeval.core.progress import advance
 from chunkeval.core.schema import Config
 from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 
@@ -357,6 +358,7 @@ class ChatLLM:
     def chat_many(self, batch: list[list[dict[str, str]]], json_schema: dict | None = None,
                   concurrency: int | None = None,
                   on_result: Callable[[int, LLMResult | Exception], None] | None = None,
+                  progress: bool = False,
                   ) -> list[LLMResult | Exception]:
         """Run many `chat` requests concurrently; return one result per request, in input order.
 
@@ -371,6 +373,10 @@ class ChatLLM:
         `on_result(index, result)`: called as soon as each request finishes, in completion order,
         always from the calling thread (so it's safe to append to a file there). Use it with
         `store.append_jsonl` so a crash keeps every finished item, not just finished batches.
+
+        `progress`: report each finished request, failed ones included, to the stage's progress
+        (`core/progress.py`: one `advance()` after `on_result`). The caller starts the step with the total.
+        Off by default, so a batch that is only a part of a step (gen-qa's per-document calls) doesn't count.
 
         Warns when the batch's largest prompt reaches PROMPT_WARN_SHARE of `prompt_budget`: the
         prompts are about to outgrow the window, and the first one that does stops its stage.
@@ -394,6 +400,8 @@ class ChatLLM:
                 results[i] = result
                 if on_result is not None:
                     on_result(i, result)
+                if progress:
+                    advance()
         except BaseException:
             # Ctrl+C or an error in on_result: drop the queued requests. A plain `with` block
             # would wait for ALL of them to run first, which can mean hours on a large batch.

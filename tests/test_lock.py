@@ -12,10 +12,12 @@ import signal
 import subprocess
 import sys
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
-from chunkeval.core.lock import LOCK_NAME, StageRunning, stage_lock
+from chunkeval.core import lock
+from chunkeval.core.lock import LOCK_NAME, RETRY_DELAY, StageRunning, probe, stage_lock
 
 
 @pytest.fixture
@@ -145,6 +147,143 @@ def test_a_held_lock_with_unreadable_details_is_still_a_clean_refusal(cfg, lock_
     assert "can't start stage parse: another stage is running" in message and "Ctrl+C" in message
     assert "process" not in message and "started" not in message
     assert lock_file.read_bytes() == content                                      # a refused stage erases nothing
+
+
+# --------------------------------------------------------------------------------------
+# The probe: who holds the lock, read-only
+# --------------------------------------------------------------------------------------
+
+def test_probe_without_a_lock_file_says_not_held_and_creates_nothing(cfg, lock_file):
+    assert probe(cfg) == (False, None)
+    assert not cfg.paths.runs_dir.exists()                                        # not even the folder
+
+
+def test_probe_of_a_free_lock_says_not_held_and_leaves_the_file_alone(cfg, lock_file):
+    with stage_lock(cfg, "gen-qa"):
+        pass
+    assert probe(cfg) == (False, None) and lock_file.read_bytes() == b""
+
+    left = b'{"stage": "answer", "run_id": "old", "pid": 1, "started": "2026-01-01T00:00:00"}'   # a killed stage's
+    lock_file.write_bytes(left)
+    assert probe(cfg) == (False, None)                                            # the lock decides, not the content
+    assert lock_file.read_bytes() == left
+
+
+def test_probe_names_the_stage_that_holds_the_lock(cfg, lock_file):
+    with stage_lock(cfg, "gen-qa"):
+        held, details = probe(cfg)
+        content = lock_file.read_bytes()
+        assert probe(cfg) == (held, details) and lock_file.read_bytes() == content     # reading changes nothing
+    assert held is True
+    assert details == {"stage": "gen-qa", "run_id": cfg.run_id, "pid": os.getpid(), "started": details["started"]}
+    assert probe(cfg) == (False, None)                                            # and the lock is free again
+
+
+@pytest.mark.parametrize("content", [b"", b'{"stage": "gen-qa", "run_id": "full_da', b"garbage", b"\xff\xfe\x00",
+                                     b'{"stage": "gen-qa"}', b"[1, 2]"])
+def test_probe_of_a_held_lock_with_unreadable_details_says_held_without_them(cfg, lock_file, foreign_lock, content):
+    foreign_lock(content)
+    assert probe(cfg) == (True, None)
+    assert lock_file.read_bytes() == content
+
+
+@pytest.fixture
+def pauses(monkeypatch):
+    """Replace the `time` of lock.py: `sleep` records its argument and runs `pauses.during()` (what happens
+    while the stage waits). No test sleeps."""
+    seen = SimpleNamespace(delays=[], during=lambda: None)
+
+    def sleep(seconds):
+        seen.delays.append(seconds)
+        seen.during()
+    monkeypatch.setattr(lock, "time", SimpleNamespace(sleep=sleep))
+    return seen
+
+
+def probe_that_lets_go_during_the_pause(lock_file, pauses):
+    """A reader holding a shared lock on the lock file, as `probe` does for an instant, that lets go when the stage
+    pauses. Returns what to call to let go in a `finally`, should the pause never come."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    reader = os.open(lock_file, os.O_RDONLY | os.O_CREAT, 0o644)
+    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    released = []
+
+    def release():
+        os.close(reader)                                                          # the probe is done a moment later
+        released.append(True)
+    pauses.during = release
+    return lambda: None if released else os.close(reader)
+
+
+def test_a_stage_that_meets_a_probe_tries_once_more_before_refusing(cfg, lock_file, pauses):
+    """`probe` holds a shared lock for an instant, and a stage starting then would be refused by mistake."""
+    clean_up = probe_that_lets_go_during_the_pause(lock_file, pauses)
+    try:
+        with stage_lock(cfg, "parse"):
+            assert json.loads(lock_file.read_text(encoding="utf-8"))["stage"] == "parse"
+    finally:
+        clean_up()
+    assert pauses.delays == [RETRY_DELAY] and 0 < RETRY_DELAY <= 0.1
+    assert lock_file.read_bytes() == b""
+
+
+@pytest.mark.parametrize("left", [
+    b'{"stage": "answer", "run_id": "old", "pid": 1, "started": "2026-01-01T00:00:00"}',      # a killed stage's details
+    b'{"stage": "gen-', b"garbage", b""])
+def test_a_probe_is_waited_out_whatever_the_lock_file_holds(cfg, lock_file, pauses, left):
+    """After a SIGKILL the file keeps the dead stage's details (and its stage file says "running", so every `read` probes):
+    the retry doesn't depend on the file being empty. Without it the stage would be refused, naming a dead process."""
+    lock_file.parent.mkdir(parents=True)
+    lock_file.write_bytes(left)
+    clean_up = probe_that_lets_go_during_the_pause(lock_file, pauses)
+    try:
+        with stage_lock(cfg, "parse"):
+            assert json.loads(lock_file.read_text(encoding="utf-8"))["stage"] == "parse"      # ours, nothing of the old
+    finally:
+        clean_up()
+    assert pauses.delays == [RETRY_DELAY]
+
+
+def test_a_probe_is_waited_out_after_a_real_stage_was_killed(cfg, lock_file, holder, pauses):
+    holder.send_signal(signal.SIGKILL)
+    holder.wait()
+    assert json.loads(lock_file.read_text(encoding="utf-8"))["pid"] == holder.pid        # its details are still there
+    clean_up = probe_that_lets_go_during_the_pause(lock_file, pauses)
+    try:
+        with stage_lock(cfg, "parse"):
+            assert json.loads(lock_file.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    finally:
+        clean_up()
+
+
+@pytest.mark.parametrize("content", [b"", b'{"stage": "gen-qa", "run_id": "r", "pid": 1, "started": "x"}', b"garbage",
+                                     b'{"stage": "gen-'])
+def test_a_stage_still_meets_a_held_lock_after_one_retry_whatever_its_file_holds(cfg, lock_file, foreign_lock, pauses,
+                                                                                  content):
+    foreign_lock(content)
+    with pytest.raises(StageRunning) as e:
+        with stage_lock(cfg, "parse"):
+            pytest.fail("the lock was given to a second stage")
+    assert "can't start stage parse" in str(e.value)
+    assert pauses.delays == [RETRY_DELAY]                                         # one try more, not a wait
+    assert lock_file.read_bytes() == content                                      # and a refused stage erases nothing
+
+
+def test_the_retry_names_a_stage_whose_details_arrived_meanwhile(cfg, lock_file, foreign_lock, pauses):
+    """A stage that has just taken the lock writes its details a moment later: the refusal can then name it."""
+    foreign_lock(b"")
+    details = {"stage": "gen-qa", "run_id": "other-run", "pid": 4242, "started": "2026-12-14T10:00:00"}
+    pauses.during = lambda: lock_file.write_text(json.dumps(details), encoding="utf-8")
+    with pytest.raises(StageRunning) as e:
+        with stage_lock(cfg, "parse"):
+            pass
+    assert "stage gen-qa of run other-run is running" in str(e.value) and "process 4242" in str(e.value)
+
+
+def test_a_free_lock_is_taken_without_a_pause(cfg, pauses):
+    with stage_lock(cfg, "parse"):
+        pass
+    assert pauses.delays == []
 
 
 # --------------------------------------------------------------------------------------

@@ -23,6 +23,7 @@ from ragas.metrics._faithfulness import NLIStatementInput
 from ragas.run_config import RunConfig
 
 from chunkeval.core.config import Secrets
+from chunkeval.core.progress import step, track
 from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 from chunkeval.evaluation import ragas_eval
 from chunkeval.evaluation.answering import ABSTENTION_PHRASE, GOLD_PASSAGE, Answer
@@ -184,6 +185,36 @@ def test_judge_sends_the_config_settings_and_counts_usage(cfg, monkeypatch):
                                                 + record["output_tokens"] * price.output) / 1e6)
 
 
+def test_judge_reports_each_call_that_ends_and_none_the_cap_refused(cfg, monkeypatch, tmp_path):
+    """An answered call, an unusable output and an API error each count once in the stage's progress (the result
+    of an API error is None, as before); a call that the cap refused before asking doesn't."""
+    client = FakeJudge()
+    monkeypatch.setattr(ragas_eval, "judge_client", lambda cfg, secrets: client)
+    error = openai.APIConnectionError(request=httpx.Request("POST", "https://api.openai.com/v1"))
+    client.respond = lambda p: (error if "unreachable" in p else "not JSON" if "unusable" in p else fake_judge(p))
+
+    def ask(judge, statement):
+        data = NLIStatementInput(context="Seeds were sown in May.", statements=[statement])
+        return asyncio.run(judge.ask("nli", data))
+
+    judge = Judge(cfg, SECRETS, {}, judge_settings(cfg, SECRETS), on_record=lambda r: None)
+    with track(cfg, "eval", tmp_path / "eval.log") as tracker:
+        step("judge calls", 10)
+        assert ask(judge, "Seeds were sown.")["error"] is None
+        assert tracker.record["done"] == 1
+        assert ask(judge, "unusable output")["error"] is not None                 # cached with its error, after the fix-ups
+        assert tracker.record["done"] == 2
+        assert ask(judge, "unreachable server") is None and judge.api_errors == 1
+        assert tracker.record["done"] == 3
+        ask(judge, "Seeds were sown.")                                            # answered by the cache of this run
+        assert tracker.record["done"] == 3
+
+        judge.spent = judge.cap                                                   # the cap is reached
+        assert ask(judge, "Another statement.") is None and judge.over_budget == 1
+        assert tracker.record["done"] == 3                                        # refused: not a call that ended
+        assert (tracker.record["step"], tracker.record["total"]) == ("judge calls", 10)
+
+
 def test_ragas_sample_is_nested_and_in_file_order():
     pairs = [QAPair(id=f"d:q{i}", doc_id="d", corpus="papers", unit_id=f"q{i}", question="?", answer="-",
                     question_type="factoid", evidence=[], meta={}) for i in range(30)]
@@ -338,6 +369,35 @@ def test_unreadable_output_is_cached_and_scores_nan(evaluated):
     assert len(client.prompts) == before
     summary = json.loads((run_dir(cfg) / "ragas_summary.json").read_text(encoding="utf-8"))["by_corpus"]["papers"]
     assert summary[GOLD_PASSAGE]["answer_relevancy"]["nan"] == (~table[table["setup"] == GOLD_PASSAGE]["abstained"]).sum()
+
+
+def test_eval_reports_the_estimates_calls_as_its_total(evaluated, steps, tmp_path):
+    """The step starts after the cap check with the estimate's call count, and each call that ends counts. A run with
+    everything cached has no step; a dry run neither."""
+    cfg, client = evaluated
+    with track(cfg, "eval", tmp_path / "dry.log"):
+        evaluate(cfg, dry_run=True)
+    assert steps == []                                                           # asked nothing, no step
+
+    with track(cfg, "eval", tmp_path / "eval.log") as tracker:
+        evaluate(cfg)
+    assert tracker.record["done"] == len(client.prompts)
+    assert steps == [("judge calls", len(client.prompts))]                       # the fake's NLI calls match the estimate
+
+    with track(cfg, "eval", tmp_path / "again.log"):
+        evaluate(cfg)                                                            # all cached
+    assert len(steps) == 1                                                       # no new step
+
+
+def test_the_cap_that_stops_a_run_leaves_its_refused_calls_uncounted(evaluated, steps, monkeypatch, tmp_path):
+    cfg, client = evaluated
+    cfg.ragas.max_cost_usd = 5
+    monkeypatch.setattr(ragas_eval, "count_tokens", lambda text: 0)               # estimate: $0
+    client.prompt_tokens = int(4 / cfg.ragas.prices[cfg.llm.judge.model].input * 1e6)    # each call: $4
+    with track(cfg, "eval", tmp_path / "eval.log") as tracker:
+        with pytest.raises(RuntimeError, match="the cap ragas.max_cost_usd .* was reached"):
+            evaluate(cfg)
+    assert tracker.record["done"] == len(client.prompts) < steps[0][1]           # the refused calls never ended
 
 
 def test_dry_run_and_the_cost_cap_ask_nothing(evaluated):

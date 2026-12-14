@@ -15,6 +15,7 @@ import requests
 
 from chunkeval.core import llm
 from chunkeval.core.config import Secrets
+from chunkeval.core.progress import track
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.core.store import write_jsonl
 from chunkeval.corpus import embedding
@@ -138,6 +139,31 @@ def test_run_embeds_every_file(stage, fake):
                 assert (meta["embedder"], meta["corpus"], meta["variant"], meta["n"]) == (name, corpus, variant, 3)
                 assert meta["settings"]["revision"] == stage.embedding.models[name].revision
                 assert meta["settings"]["dtype"] == "float16"
+
+
+def test_run_reports_the_files_to_embed_over_every_embedder(stage, fake, steps, monkeypatch, tmp_path):
+    """One step, "chunk files", totalled before the first model loads: the files that need embedding with any of
+    the embedders, a file counted when its vectors are written. A re-run has none, and counts only what changed."""
+    files = len(variants(stage)) * len(stage.paths.corpora)
+    at_load = []                                                          # (done, total) when each model is about to load
+    checked = embedding.check_gpu_free
+    monkeypatch.setattr(embedding, "check_gpu_free",
+                        lambda secrets: (at_load.append((tracker.record["done"], tracker.record["total"])),
+                                         checked(secrets)))
+
+    with track(stage, "embed", tmp_path / "embed.log") as tracker:
+        run_all(stage)
+        assert tracker.record["done"] == 2 * files
+        assert at_load == [(0, 2 * files), (files, 2 * files)]            # the total was known before the first load
+        assert fake.gpu_checks == 2                                       # and the GPU is still checked before each model
+
+        run_all(stage)
+        assert tracker.record["done"] == 0
+
+        write_jsonl(chunks_file(stage, "papers", "sentence_overlap"), make_chunks("papers", "sentence_overlap", n=4))
+        run(stage, Secrets(), corpora=["papers", "reports"], embedders=["qwen3_06b"])
+        assert tracker.record["done"] == 1                                # one changed file, one embedder
+    assert steps == [("chunk files", 2 * files), ("chunk files", 0), ("chunk files", 1)]
 
 
 def test_rerun_embeds_only_what_changed(stage, fake):
