@@ -141,7 +141,8 @@ OPTIONS: dict[str, Callable[[argparse.ArgumentParser], Any]] = {
              "a later full run reuses what the pilot paid for"),
     "dry_run": lambda p: p.add_argument(
         "--dry-run", action="store_true",
-        help="estimate the judge's cost of everything not cached yet, then stop: no API call, nothing written"),
+        help="estimate the judge's cost of everything not cached yet, save the estimate to "
+             "runs/<run_id>/ragas/estimate.json, then stop: no API call, no scores written"),
     "corpus": lambda p: p.add_argument(
         "corpus", metavar="CORPUS", help="the corpus to remove; it must be out of every config's paths.corpora"),
     "yes": lambda p: p.add_argument(

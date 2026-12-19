@@ -38,7 +38,7 @@ How Ragas is called: one Ragas prompt at a time (`Judge.ask`), not through `raga
     the same answer in several setups, 27% of the answer-only calls; the gold answer's claims, once per
     question instead of once per setup);
   - an API error is told apart from an unusable output (`ragas.evaluate` makes both NaN): an API error
-    caches nothing and stops the stage before anything is written, and the re-run asks only it; an
+    caches nothing and stops the stage before any score is written, and the re-run asks only it; an
     output the parser can't read even after Ragas' fix-up requests is cached with its error (the same
     call at temperature 0 would fail again) and makes that metric NaN;
   - the judge is `JudgeLLM`, an `openai` client with the config's model, temperature and seed. Ragas'
@@ -51,9 +51,10 @@ Two deliberate departures from Ragas' defaults, as they would only cost money:
 
 Cost. Before any call, the stage counts the input tokens of every call it doesn't have cached (the
 prompts as they will be sent, o200k tokenizer), estimates their output tokens (the cache's mean per
-prompt once it has a few, else OUTPUT_GUESS) and refuses to start above ragas.max_cost_usd; `--dry-run`
-stops after the estimate. While running, it stops asking once the new spend reaches the cap. Each cache
-line holds the tokens and USD of its call; cost.json has the totals.
+prompt once it has a few, else OUTPUT_GUESS), saves the estimate to estimate.json (a dry run or not: the
+UI reads it before asking for confirmation) and refuses to start above ragas.max_cost_usd; `--dry-run`
+stops after the estimate, with no call and no scores written. While running, it stops asking once the new
+spend reaches the cap. Each cache line holds the tokens and USD of its call; cost.json has the totals.
 
 Abstentions (decided 2026-10-11; `Answer.abstained`, see answering.is_abstention). Ragas 0.2.15 scores an
 abstention as relevancy 0 (noncommittal) and factual correctness 0, and its faithfulness at random (NaN,
@@ -76,6 +77,7 @@ Reads:  runs/<run_id>/answers/<corpus>_<setup>.jsonl (up to date: `chunkeval ans
 Writes: runs/<run_id>/ragas/per_question.parquet   one row per (question_id, corpus, setup)
         runs/<run_id>/ragas/details.jsonl          per row: the judge's verdicts, reasons, statements, claims
         runs/<run_id>/ragas/cost.json              calls, tokens and USD: this run, and all the table rests on
+        runs/<run_id>/ragas/estimate.json          the estimate of the last `eval`, a dry run too (`estimate_path`)
         data/llm_cache/ragas_cache.jsonl           every judge call (append-only cache, see above)
         runs/<run_id>/ragas_summary.json           means and NaN counts per corpus and setup
 The rows' Ragas inputs (the four fields above, per row) are written by `chunkeval export-ragas`
@@ -99,6 +101,7 @@ import string
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, NamedTuple
 
@@ -121,7 +124,7 @@ from ragas.prompt import PydanticPrompt
 from ragas.run_config import RunConfig
 
 from chunkeval.core import progress
-from chunkeval.core.config import Secrets
+from chunkeval.core.config import Secrets, shown_path
 from chunkeval.core.llm import ollama_model_digest, unload_ollama_model
 from chunkeval.core.schema import Config
 from chunkeval.core.store import append_jsonl, read_jsonl, run_dir, write_json, write_jsonl, write_table
@@ -743,6 +746,12 @@ def ragas_cache_path(cfg: Config) -> Path:
     return cfg.paths.llm_cache_dir / "ragas_cache.jsonl"
 
 
+def estimate_path(cfg: Config) -> Path:
+    """<runs_dir>/<run_id>/ragas/estimate.json: the estimate of the last `eval` that got that far. Creates
+    nothing, so the UI and `chunkeval status` can compute it for a run that has no folder yet."""
+    return cfg.paths.runs_dir / cfg.run_id / "ragas" / "estimate.json"
+
+
 def details(qa: QAPair, a: Answer, judged: dict[str, Any]) -> dict[str, Any]:
     """One line of details.jsonl: the texts and everything the judge returned for a row (an unusable
     output as {"error": ...}), to read why a score is what it is."""
@@ -811,9 +820,10 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
 
     1. Inputs: each corpus's answer files must be up to date (`load_corpus_answers`).
     2. Estimate: the calls the cache doesn't hold, their tokens and USD; refused above
-       ragas.max_cost_usd; `dry_run` stops here, with nothing asked or written.
+       ragas.max_cost_usd. The estimate is saved to `estimate_path` first, a dry run or not; `dry_run` stops
+       here, with nothing asked and no scores written.
     3. The judge is asked what is missing. An API error, or the cap reached while running, stops the
-       stage before anything is written; what was paid is cached, and the re-run asks only the rest.
+       stage before any score is written; what was paid is cached, and the re-run asks only the rest.
     4. The table covers every corpus with questions, like the retrieval table: a corpus outside
        `corpora` comes from the cache only, and is left out (with a warning) if any of its calls is missing.
     """
@@ -859,8 +869,17 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
              cost["output_tokens"] / 1e6, cost["cost_usd"], cap)
     for kind, b in sorted(cost["by_prompt"].items()):
         log.info("  %-17s %6d calls  %9d input tokens  ~$%.3f", kind, b["calls"], b["input_tokens"], b["cost_usd"])
+    judge_price = cfg.ragas.prices.get(cfg.llm.judge.model) if cfg.llm.judge.provider == "openai" else None
+    saved = write_json(estimate_path(cfg), {
+        "written": datetime.now().isoformat(timespec="seconds"), "run_id": cfg.run_id, "dry_run": dry_run,
+        "corpora": corpora, "pilot": pilot, "rows": len(in_scope), "judge": cfg.llm.judge.model,
+        "price_per_mtok": judge_price.model_dump() if judge_price else None, "max_cost_usd": cap,
+        "over_cap": cost["cost_usd"] > cap, "cached_calls": len(estimator.cached), "calls": cost["calls"],
+        "input_tokens": cost["input_tokens"], "output_tokens": cost["output_tokens"],
+        "cost_usd": round(cost["cost_usd"], 4),
+        "by_prompt": {k: {**b, "cost_usd": round(b["cost_usd"], 4)} for k, b in cost["by_prompt"].items()}})
     if dry_run:
-        log.info("dry run: nothing asked, nothing written")
+        log.info("dry run: nothing asked, estimate saved to %s", shown_path(saved))
         return
     if cost["cost_usd"] > cap:
         raise RuntimeError(f"the judge calls would cost ~${cost['cost_usd']:.2f}, above ragas.max_cost_usd "
@@ -882,7 +901,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
         if judge.api_errors or judge.over_budget:
             why = (f"{judge.api_errors} call(s) failed (API errors, see the warnings above)" if judge.api_errors
                    else f"the cap ragas.max_cost_usd (${cap:.2f}) was reached with {judge.over_budget} call(s) left")
-            raise RuntimeError(f"{why}; nothing written, the {len(new)} paid call(s) are cached: re-run "
+            raise RuntimeError(f"{why}; no scores written, the {len(new)} paid call(s) are cached: re-run "
                                f"`chunkeval eval` to ask only the rest")
     judged_rows: dict[str, list[dict[str, Any]]] = {}
     for corpus, rows in items.items():
@@ -896,7 +915,7 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
     if left_out:
         log.warning("left out of the table: %s", "; ".join(left_out))
     if not judged_rows:
-        log.warning("no corpus has rows to score: nothing written")
+        log.warning("no corpus has rows to score: no scores written")
         return
 
     # 4. Scores, then the outputs. The cosines need bge-m3 on the GPU, which `check_gpu_free` refuses while

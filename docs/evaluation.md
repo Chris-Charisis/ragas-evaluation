@@ -184,7 +184,7 @@ uv run chunkeval answer --corpus papers
 ## Ragas evaluation (`eval`)
 
 ```bash
-uv run chunkeval eval --dry-run          # the cost of every judge call not cached yet: no API call, nothing written
+uv run chunkeval eval --dry-run          # the cost of every judge call not cached yet: no API call, no scores; saves runs/<run_id>/ragas/estimate.json
 uv run chunkeval eval --pilot 20         # the first 20 questions of each corpus's sample: the real cost per question
 uv run chunkeval eval                    # the whole sample; asks the judge only what isn't cached
 ```
@@ -222,14 +222,14 @@ Each row also carries `abstained`, `answer_error`, `evidence_shown`, `response_w
 **How Ragas is called.** With Ragas' own prompts, output parsers and scoring code, but one prompt at a time instead of through `ragas.evaluate`:
 - **Every judge call is cached** in `data/llm_cache/ragas_cache.jsonl` as soon as it returns, keyed by its rendered prompt and the judge settings. A re-run asks only what is new, a crash loses only the calls in flight, and identical calls are asked once: the same chunk judged for the same question in several setups, the same answer in several setups, the gold answer's claims (once per question, not once per setup). The cache is shared by every `run_id` and data dir, so another run pays only for the calls no run has made, e.g. a hybrid-retrieval run pays nothing for the gold-passage setup.
 - **Until 2026-10-28 each run kept its own caches** (`runs/<run_id>/answer_cache.jsonl` and `ragas_cache.jsonl`). Those of `v2-pilot` and `full_data-v1.0` were merged into `data/llm_cache/` (24,607 answers, 61,225 judge calls, no key in two runs); the old files are left in place, unused. A dry run of `eval` on `full_data-v1.0` then found every call cached ($0.00).
-- **API errors are not unusable outputs.** `ragas.evaluate` turns both into NaN. Here an API error caches nothing and stops the stage before anything is written; the re-run asks only it. An output Ragas can't parse, even after its 3 fix-up requests, is cached with its error (at temperature 0 it would fail again) and makes that metric NaN.
+- **API errors are not unusable outputs.** `ragas.evaluate` turns both into NaN. Here an API error caches nothing and stops the stage before any score is written; the re-run asks only it. An output Ragas can't parse, even after its 3 fix-up requests, is cached with its error (at temperature 0 it would fail again) and makes that metric NaN.
 - **The judge client** sends the config's model, temperature and seed. It replaces Ragas' LangchainLLMWrapper, which sets the temperature and `n` on a shared client before each call, so concurrent calls could go out with each other's settings.
 - **Checked against Ragas:** a test runs each of the 5 metrics through Ragas itself and through the stage on the same fake judge, and gets the same prompts and the same scores.
 - **Two departures from Ragas' defaults,** both because they would only cost money: relevancy generates 1 question, not 3 (in 0.2.15 those are 3 separate calls at temperature ~0, i.e. the same question three times), and a claim check with no claims isn't sent.
 
 **The cost guard:**
-- **Before any call,** the stage counts the input tokens of every call it doesn't have cached (the prompts exactly as they will be sent) and estimates the output tokens: from the cache's mean per prompt once it has 5 calls of a kind, else a fixed guess. It logs the estimate per prompt and **refuses to start above `ragas.max_cost_usd`** ($100). `--dry-run` stops after the estimate.
-- **While running,** it stops asking once the new spend reaches the cap. What was paid is cached, nothing is written, and the re-run continues.
+- **Before any call,** the stage counts the input tokens of every call it doesn't have cached (the prompts exactly as they will be sent) and estimates the output tokens: from the cache's mean per prompt once it has 5 calls of a kind, else a fixed guess. It logs the estimate per prompt, saves it to `estimate.json` (see below) and **refuses to start above `ragas.max_cost_usd`** ($100). `--dry-run` stops after the estimate: no API call, no scores written, only `estimate.json`.
+- **While running,** it stops asking once the new spend reaches the cap. What was paid is cached, no scores are written, and the re-run continues.
 - **Prices** are in `ragas.prices`, per judge model; a config whose OpenAI judge has no price fails at load.
 - **The bill is at most what is reported:** prompt-cache hits are priced as full input. In practice there are none: every Ragas prompt's fixed part is under OpenAI's 1,024-token caching minimum.
 
@@ -237,6 +237,7 @@ Each row also carries `abstained`, `answer_error`, `evidence_shown`, `response_w
 - **`runs/<run_id>/ragas/per_question.parquet`:** one row per (question_id, corpus, setup). `method` and `overlap` are empty for the gold passage.
 - **`runs/<run_id>/ragas/details.jsonl`:** per row, the texts and everything the judge returned: each chunk's verdict and reason, the attributed sentences, the statements and claims with their verdicts, the generated question. This is where to read why a score is what it is.
 - **`runs/<run_id>/ragas/cost.json`:** calls, tokens and USD of this run (with its estimate) and of all the calls the table rests on, by prompt, plus the cost per question across all setups, to size `sample_per_corpus`.
+- **`runs/<run_id>/ragas/estimate.json`:** the estimate of the last `eval` that got as far as estimating, a dry run or not (`dry_run` says which), written before the cap check and before any call, so a run refused above the cap leaves it too. A run that fails earlier (stale answers) leaves an earlier file as it was. It holds what the log lines show, for a program to read (the UI shows it before asking for confirmation): `written`, `run_id`, `dry_run`, `corpora`, `pilot`, `rows`, `judge`, `price_per_mtok` (null when the judge isn't on OpenAI or has no price: the cost is then 0), `max_cost_usd`, `over_cap`, `cached_calls`, then `calls`, `input_tokens`, `output_tokens`, `cost_usd` and `by_prompt` with each prompt's calls, tokens and USD (every USD rounded to 4 decimals, as in `cost.json`).
 - **`data/llm_cache/ragas_cache.jsonl`:** every judge call of every run, with its output or error, model, tokens and cost.
 - **`runs/<run_id>/ragas_summary.json`:** per corpus and setup, each metric's mean and NaN count; the summary lines are also logged.
 - **A pilot** writes the same files, covering only its questions; the full run rewrites them. The table covers every corpus with questions: a corpus outside `--corpus` comes from the cache only, and is left out with a warning if a call is missing.

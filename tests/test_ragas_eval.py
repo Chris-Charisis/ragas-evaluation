@@ -9,6 +9,7 @@ answers and a fake generator that answers from what it is shown; the embedder is
 import asyncio
 import json
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -28,7 +29,7 @@ from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 from chunkeval.evaluation import ragas_eval
 from chunkeval.evaluation.answering import ABSTENTION_PHRASE, GOLD_PASSAGE, Answer, answer_path
 from chunkeval.evaluation.ragas_eval import (INPUT_FIELDS, METRICS, PROMPTS, ROW_KEY, CachedJudge, Judge, JudgeLLM,
-                                            judge_row, judge_rows, judge_settings, judged_scores, ragas_cache_path,
+                                            estimate_path, judge_row, judge_rows, judge_settings, judged_scores, ragas_cache_path,
                                             ragas_sample, rouge_l, sentences, token_f1)
 from chunkeval.evaluation.retrieval import stored_provenance, variant_chunks
 from chunkeval.qa.filtering import filter_paths
@@ -412,9 +413,143 @@ def test_dry_run_and_the_cost_cap_ask_nothing(evaluated):
     assert client.prompts == [] and not (run_dir(cfg, "ragas") / "per_question.parquet").exists()
 
 
+ESTIMATE_FIELDS = ["written", "run_id", "dry_run", "corpora", "pilot", "rows", "judge", "price_per_mtok",
+                   "max_cost_usd", "over_cap", "cached_calls", "calls", "input_tokens", "output_tokens", "cost_usd",
+                   "by_prompt"]
+
+
+def saved_estimate(cfg) -> dict:
+    return json.loads(estimate_path(cfg).read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def estimates(monkeypatch):
+    """What `estimate()` returned in each call of the stage, unrounded."""
+    seen = []
+    original = ragas_eval.estimate
+
+    def spy(*args, **kwargs):
+        seen.append(original(*args, **kwargs))
+        return seen[-1]
+    monkeypatch.setattr(ragas_eval, "estimate", spy)
+    return seen
+
+
+def test_dry_run_saves_its_estimate_and_writes_no_scores(evaluated, estimates):
+    cfg, client = evaluated
+    assert evaluate(cfg, dry_run=True) is None and client.prompts == []
+    ragas_dir = run_dir(cfg, "ragas")
+    assert sorted(p.name for p in ragas_dir.iterdir()) == ["estimate.json"]       # no table, details or cost
+    assert not ragas_cache_path(cfg).exists() and not (run_dir(cfg) / "ragas_summary.json").exists()
+
+    saved, [cost] = saved_estimate(cfg), estimates
+    assert list(saved) == ESTIMATE_FIELDS
+    assert saved["dry_run"] is True and saved["run_id"] == cfg.run_id and saved["judge"] == cfg.llm.judge.model
+    assert saved["corpora"] == ["papers"] and saved["pilot"] is None and saved["rows"] == 3 * 2
+    assert saved["price_per_mtok"] == cfg.ragas.prices[cfg.llm.judge.model].model_dump()
+    assert saved["max_cost_usd"] == cfg.ragas.max_cost_usd and saved["over_cap"] is False
+    assert saved["cached_calls"] == 0 and saved["calls"] == cost["calls"] > 0
+    assert (saved["input_tokens"], saved["output_tokens"]) == (cost["input_tokens"], cost["output_tokens"])
+    assert saved["cost_usd"] == round(cost["cost_usd"], 4) > 0
+    assert saved["by_prompt"] == {k: {**b, "cost_usd": round(b["cost_usd"], 4)} for k, b in cost["by_prompt"].items()}
+    assert sum(b["calls"] for b in saved["by_prompt"].values()) == saved["calls"]
+    assert datetime.fromisoformat(saved["written"]).microsecond == 0
+
+
+def test_dry_run_with_everything_cached_estimates_nothing(evaluated):
+    cfg, client = evaluated
+    evaluate(cfg)
+    asked = len(client.prompts)
+    before = saved_estimate(cfg)
+    assert before["dry_run"] is False                                              # the full run's own estimate
+    evaluate(cfg, dry_run=True)
+    saved = saved_estimate(cfg)
+    assert saved["dry_run"] is True and saved["calls"] == 0 and saved["cost_usd"] == 0
+    assert saved["cached_calls"] == asked > 0 and saved["over_cap"] is False and saved["by_prompt"] == {}
+    assert len(client.prompts) == asked
+
+
+def test_a_run_refused_above_the_cap_leaves_its_estimate(evaluated):
+    cfg, client = evaluated
+    cfg.ragas.max_cost_usd = 1e-6
+    with pytest.raises(RuntimeError, match="above ragas.max_cost_usd"):
+        evaluate(cfg)
+    saved = saved_estimate(cfg)
+    assert saved["dry_run"] is False and saved["over_cap"] is True and saved["max_cost_usd"] == 1e-6
+    assert saved["cost_usd"] > 0
+    assert client.prompts == [] and not ragas_cache_path(cfg).exists()
+    assert sorted(p.name for p in run_dir(cfg, "ragas").iterdir()) == ["estimate.json"]
+
+    evaluate(cfg, dry_run=True)                                                    # a dry run says the same, as such
+    assert saved_estimate(cfg)["dry_run"] is True and saved_estimate(cfg)["over_cap"] is True
+
+
+def test_a_real_run_saves_its_estimate_and_cost_json_repeats_it(evaluated):
+    cfg, client = evaluated
+    evaluate(cfg)
+    saved = saved_estimate(cfg)
+    cost = json.loads((run_dir(cfg, "ragas") / "cost.json").read_text(encoding="utf-8"))
+    assert saved["dry_run"] is False and list(saved) == ESTIMATE_FIELDS
+    assert saved["cost_usd"] == cost["this_run"]["estimate_usd"] > 0
+    assert saved["price_per_mtok"] == cost["price_per_mtok"]
+    assert saved["calls"] > 0 and saved["cached_calls"] == 0 and saved["over_cap"] is False
+
+
+def test_the_estimate_records_pilot_and_corpora_as_given(evaluated):
+    cfg, client = evaluated
+    evaluate(cfg, pilot=1, dry_run=True)
+    saved = saved_estimate(cfg)
+    assert saved["pilot"] == 1 and saved["corpora"] == ["papers"] and saved["rows"] == 1 * 2
+
+    ragas_eval.run(cfg, SECRETS, corpora=["papers", "reports"], dry_run=True)       # reports has no questions: left out
+    saved = saved_estimate(cfg)
+    assert saved["corpora"] == ["papers"] and saved["pilot"] is None and saved["rows"] == 3 * 2
+
+    ragas_eval.run(cfg, SECRETS, corpora=["reports"], dry_run=True)                 # nothing in scope
+    saved = saved_estimate(cfg)
+    assert saved["corpora"] == [] and saved["rows"] == 0 and saved["calls"] == 0 and saved["cost_usd"] == 0
+    assert client.prompts == []
+
+
+def test_a_judge_that_is_not_on_openai_has_no_price_and_costs_nothing(evaluated, monkeypatch):
+    """The model keeps its entry in `ragas.prices`: `estimate()` still uses no price for a judge on Ollama, so the
+    file must not record one."""
+    cfg, client = evaluated
+    cfg.llm.judge.provider = "ollama"
+    assert cfg.llm.judge.model in cfg.ragas.prices
+    monkeypatch.setattr(ragas_eval, "ollama_model_digest", lambda base_url, model: "sha256:judge")
+    evaluate(cfg, dry_run=True)
+    saved = saved_estimate(cfg)
+    assert saved["price_per_mtok"] is None and saved["judge"] == cfg.llm.judge.model
+    assert saved["cost_usd"] == 0 and saved["calls"] > 0
+
+
+def test_a_run_that_fails_before_the_estimate_saves_none_and_keeps_an_earlier_one(evaluated):
+    cfg, client = evaluated
+    pairs = load_pairs(filter_paths(cfg)["filtered"])
+    pairs[0].question = "How many replicates did each Sahel site have?"
+    write_jsonl(filter_paths(cfg)["filtered"], pairs)
+    retrieve(cfg)                                                    # retrieved again, not answered again
+    with pytest.raises(RuntimeError, match="run `chunkeval answer` first"):
+        evaluate(cfg)
+    assert not estimate_path(cfg).exists()
+
+    estimate_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    estimate_path(cfg).write_text("an earlier estimate", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="run `chunkeval answer` first"):
+        evaluate(cfg, dry_run=True)
+    assert estimate_path(cfg).read_text(encoding="utf-8") == "an earlier estimate"
+
+
+def test_estimate_path_creates_nothing(cfg):
+    path = estimate_path(cfg)
+    assert path == cfg.paths.runs_dir / cfg.run_id / "ragas" / "estimate.json" and path.is_relative_to(cfg.paths.runs_dir)
+    assert not path.parent.exists() and not (cfg.paths.runs_dir / cfg.run_id).exists()
+
+
 def test_the_cap_stops_a_run_whose_estimate_was_too_low(evaluated, monkeypatch):
     """The spend is checked before every call: once it reaches the cap, nothing more is asked; what was
-    paid is cached and nothing is written."""
+    paid is cached and no scores are written."""
     cfg, client = evaluated
     cfg.ragas.max_cost_usd = 5                                            # whatever the config's cap is now
     monkeypatch.setattr(ragas_eval, "count_tokens", lambda text: 0)        # estimate: $0
@@ -452,7 +587,7 @@ def test_a_corpus_outside_corpus_comes_from_the_cache(evaluated, caplog):
         ragas_eval.run(cfg, SECRETS, corpora=["reports"])
     assert len(client.prompts) == asked
     assert "left out of the table: papers (not every judge call is cached" in caplog.text
-    assert "nothing written" in caplog.text
+    assert "no scores written" in caplog.text
 
 
 def test_a_local_judge_is_unloaded_before_the_cosines(evaluated, monkeypatch):

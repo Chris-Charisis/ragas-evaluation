@@ -460,7 +460,7 @@ Summary in `runs/<run_id>/answer_summary.json`. The abstention rate on `gold_pas
 
 ```bash
 uv run pytest -m openai                      # key and judge model still valid (free)
-uv run chunkeval eval --dry-run              # cost of every judge call not cached yet: no API call
+uv run chunkeval eval --dry-run              # cost of every judge call not cached yet: no API call; saved to runs/<run_id>/ragas/estimate.json
 ```
 
 Before going on: check that OpenAI hasn't announced a shutdown of the judge, `gpt-6-luna`
