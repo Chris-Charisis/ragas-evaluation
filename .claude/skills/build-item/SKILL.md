@@ -33,7 +33,7 @@ Start one `coder`, in this working folder. Its brief must stand alone, because i
 - **Tests** that must exist, including the refusals and failures.
 - **Out of scope:** what it might be tempted to do and shouldn't.
 
-When it reports, don't rely on the report. Run the offline tests yourself, look at `git diff`, and check that the finished study is untouched:
+When it reports, don't rely on the report. Run the offline tests yourself, look at `git diff --stat` and only the parts of the diff where the brief's decisions land (the reviewer reads all of it), and check that the finished study is untouched:
 
 ```bash
 B=~/ragas-backup-2026-12-10 C=data/llm_cache
@@ -55,8 +55,8 @@ Start a new `reviewer` with the plan item, the decisions from step 2 and the lis
 
 - Check each finding against the code. Reviewers are sometimes wrong, so never pass one on unchecked.
 - Send the real ones to the same coder with SendMessage, so it keeps its context. Say what goes wrong, not how to fix it, unless the fix matters.
-- Run the checks of step 2 again, then have a new reviewer look at the fixes.
-- After two rounds, stop and show the user what is still open.
+- Run the checks of step 2 again, then have a new reviewer check the fixes only: give it the findings you sent and the files the fixes touched, not the whole item again.
+- After two rounds, stop, show the user what is still open and ask whether to start another coder-reviewer round. After each later round, ask again.
 
 ## 5. Look at it
 

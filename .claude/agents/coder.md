@@ -2,7 +2,7 @@
 name: coder
 description: Implements one item of docs/ui-addition-plan.md from a written brief, with tests. Started by the build-item skill.
 model: sonnet
-effort: xhigh
+effort: high
 tools: Read, Edit, Write, Bash, Grep, Glob
 permissionMode: acceptEdits
 color: blue
