@@ -524,6 +524,21 @@ def test_a_judge_that_is_not_on_openai_has_no_price_and_costs_nothing(evaluated,
     assert saved["cost_usd"] == 0 and saved["calls"] > 0
 
 
+def test_cost_json_records_no_price_for_a_judge_not_on_openai(evaluated, monkeypatch):
+    """`judge_price` is the one rule: a judge on Ollama is charged nothing although its model name has a price, and
+    cost.json says so, as estimate.json does."""
+    cfg, client = evaluated
+    cfg.llm.judge.provider = "ollama"
+    assert cfg.llm.judge.model in cfg.ragas.prices
+    monkeypatch.setattr(ragas_eval, "ollama_model_digest", lambda base_url, model: "sha256:judge")
+    monkeypatch.setattr(ragas_eval, "unload_ollama_model", lambda base_url, model: None)
+    evaluate(cfg)
+    assert client.prompts                                                      # the judge was asked
+    cost = json.loads((run_dir(cfg, "ragas") / "cost.json").read_text(encoding="utf-8"))
+    assert cost["price_per_mtok"] is None and saved_estimate(cfg)["price_per_mtok"] is None
+    assert cost["this_run"]["calls"] > 0 and cost["this_run"]["cost_usd"] == 0 and cost["table"]["cost_usd"] == 0
+
+
 def test_a_run_that_fails_before_the_estimate_saves_none_and_keeps_an_earlier_one(evaluated):
     cfg, client = evaluated
     pairs = load_pairs(filter_paths(cfg)["filtered"])

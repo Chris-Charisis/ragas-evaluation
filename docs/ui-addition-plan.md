@@ -97,11 +97,16 @@ A new package, `src/chunkeval/ui/`, with its own dependency group, `ui`. Started
 
 1. **Run:** every stage with its status, progress, time left and log, and buttons to run or stop it. When the config guard refuses, it shows the changed settings and two choices: start a new experiment, or accept the change.
   - Start each stage in a session of its own, so closing the UI doesn't stop it. Stop sends SIGINT, which already unloads the model and keeps what was finished.
+  - **Stop and the GPU** (found in the review of 1.1, traced in the code, not reproduced): after SIGINT, `ChatLLM.chat_many` doesn't wait for the Ollama requests already sent, and the unload waits 60 s, then only warns. So the lock can be free while a request still uses the GPU. Decide whether the UI waits for the process to exit, not only for the lock, before it lets another stage start.
+  - **A dry run ends as `done`:** `eval --dry-run` writes its progress file like a real run, so the screen must not show `eval` as finished after an estimate.
+  - **`unknown` comes with its reason:** show the detail `chunkeval status` gives next to the state. On `full_data-v1.0`, `chunk` and `filter-qa` stay `unknown`: their outputs predate the records that say how they were made.
 2. **Evaluate:** unlocked only after an estimate, and confirmed with the dollar amount on screen. `ragas.max_cost_usd` stays the hard cap.
+  - The estimate is `runs/<run_id>/ragas/estimate.json` (1.5). It doesn't say whether it is still current, so run a fresh `eval --dry-run` just before asking for confirmation.
+  - 0 calls to ask means the table is complete. That is the full check `chunkeval status` doesn't make: it probes one row per setup.
 3. **System check:** Weaviate, with a start button; Ollama and its models; GPU memory; which keys are set, never their values.
 4. **Results:** reads `reports/latest/tables/*.csv` as they are and recomputes nothing. Differences with their intervals per corpus and metric, the failure funnel, the full report and CSV downloads, under the report's names (fixed-size, section).
 
-The first stage re-run on `full_data-v1.0` will be refused on two settings that changed form but not effect ([the guard](development.md#the-guard-on-a-runs-config)). Reading its results isn't affected.
+**The finished study, `full_data-v1.0`.** Every stage run on it is refused once, `eval --dry-run` included. The run's guard objects to two settings that changed form but not effect ([the guard](development.md#the-guard-on-a-runs-config)), and for `parse`, `chunk`, `embed` and `filter-qa` the data folder's guard objects too, since nothing recorded how their outputs were made. `--accept-config` clears both, but it replaces the run's `config.yaml` (the old one moves to `config_history/`), which changes the finished study's files. Decide in 2.1 how the UI treats that run, for example as read-only. Reading its results isn't affected.
 
 ## Phase 3: the Setup screen, for any subject
 

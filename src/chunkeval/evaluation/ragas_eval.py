@@ -126,7 +126,7 @@ from ragas.run_config import RunConfig
 from chunkeval.core import progress
 from chunkeval.core.config import Secrets, shown_path
 from chunkeval.core.llm import ollama_model_digest, unload_ollama_model
-from chunkeval.core.schema import Config
+from chunkeval.core.schema import Config, Price
 from chunkeval.core.store import append_jsonl, read_jsonl, run_dir, write_json, write_jsonl, write_table
 from chunkeval.corpus.embedding import Embedder, check_gpu_free, load_specs
 from chunkeval.evaluation import answering
@@ -255,6 +255,14 @@ def judge_client(cfg: Config, secrets: Secrets) -> Any:
                               max_retries=cfg.ragas.max_retries)
 
 
+def judge_price(cfg: Config) -> Price | None:
+    """The judge's USD per 1M tokens (ragas.prices), or None for a judge not on OpenAI, whose calls cost
+    nothing even when its model name has a price. The one rule for every call's cost, the estimate,
+    estimate.json and cost.json."""
+    judge = cfg.llm.judge
+    return cfg.ragas.prices.get(judge.model) if judge.provider == "openai" else None
+
+
 def judge_settings(cfg: Config, secrets: Secrets, ask: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     """Everything besides the prompt that decides a judge call: the judge's model and settings, the
     seed, the Ragas version (its prompts and parsers), RAGAS_EVAL_VERSION, and an Ollama judge's digest.
@@ -331,7 +339,7 @@ class Judge(CachedJudge):
         self.llm = JudgeLLM(run_config=RunConfig(max_retries=1, timeout=cfg.ragas.timeout), client=self.client,
                             model=judge.model, temperature=judge.temperature, seed=cfg.seed,
                             max_tokens=judge.max_tokens, reasoning_effort=judge.reasoning_effort)
-        self.price = cfg.ragas.prices.get(judge.model) if judge.provider == "openai" else None
+        self.price = judge_price(cfg)
         self.cap = cfg.ragas.max_cost_usd
         self.on_record = on_record
         self.semaphore = asyncio.Semaphore(cfg.ragas.max_workers)
@@ -716,8 +724,7 @@ def estimate(cfg: Config, missing: dict[str, tuple[str, str]], cache: dict[str, 
         b["calls"] += 1
         b["input_tokens"] += count_tokens(text)
         b["output_tokens"] += out_per_call[kind]
-    judge = cfg.llm.judge
-    price = cfg.ragas.prices.get(judge.model) if judge.provider == "openai" else None
+    price = judge_price(cfg)
     for b in by_prompt.values():
         b["output_tokens"] = round(b["output_tokens"])
         b["cost_usd"] = (b["input_tokens"] * price.input + b["output_tokens"] * price.output) / 1e6 if price else 0.0
@@ -869,11 +876,11 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
              cost["output_tokens"] / 1e6, cost["cost_usd"], cap)
     for kind, b in sorted(cost["by_prompt"].items()):
         log.info("  %-17s %6d calls  %9d input tokens  ~$%.3f", kind, b["calls"], b["input_tokens"], b["cost_usd"])
-    judge_price = cfg.ragas.prices.get(cfg.llm.judge.model) if cfg.llm.judge.provider == "openai" else None
+    price = judge_price(cfg)
     saved = write_json(estimate_path(cfg), {
         "written": datetime.now().isoformat(timespec="seconds"), "run_id": cfg.run_id, "dry_run": dry_run,
         "corpora": corpora, "pilot": pilot, "rows": len(in_scope), "judge": cfg.llm.judge.model,
-        "price_per_mtok": judge_price.model_dump() if judge_price else None, "max_cost_usd": cap,
+        "price_per_mtok": price.model_dump() if price else None, "max_cost_usd": cap,
         "over_cap": cost["cost_usd"] > cap, "cached_calls": len(estimator.cached), "calls": cost["calls"],
         "input_tokens": cost["input_tokens"], "output_tokens": cost["output_tokens"],
         "cost_usd": round(cost["cost_usd"], 4),
@@ -930,7 +937,6 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
     write_jsonl(out / "details.jsonl", (details(qa, a, j) for qa, a, j in scored))
     n_questions = len({(r["corpus"], r["question_id"]) for r in rows})
     table = cost_totals(list(used.values()))
-    price = cfg.ragas.prices.get(cfg.llm.judge.model)
     write_json(out / "cost.json", {
         "judge": cfg.llm.judge.model, "price_per_mtok": price.model_dump() if price else None,
         "this_run": {"estimate_usd": round(cost["cost_usd"], 4), **cost_totals(new)},
