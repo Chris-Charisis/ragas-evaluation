@@ -22,7 +22,7 @@ If a task seems to need a change to one of these, stop and say so.
 ## Tests
 
 ```bash
-uv run pytest -m "not ollama and not openai and not gpu and not weaviate"    # offline, about 65 s: after every change
+uv run pytest -m "not ollama and not openai and not gpu and not weaviate"    # offline, about 105 s: after every change
 ```
 
 - **A test must never touch the real `data/` or `runs/`.** Use `tmp_path`. The shared `cfg` fixture in `tests/conftest.py`, and `config_file` in `tests/test_cli.py`, redirect both `data_dir` and `runs_dir`. A test that loads a config of its own must redirect both too.

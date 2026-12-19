@@ -29,7 +29,9 @@ refused once until `--accept-config`. Pass it only with the config that built th
 
 **What it does** (`corpus/parsing.py`), per PDF, with Docling:
 1. Converts the PDF and keeps the body items in reading order (`parsing.include_labels`); page
-   headers, footers and page numbers never reach the text.
+   headers, footers and page numbers (Docling's furniture layer) never reach the text. Docling misses
+   a few: report_7's running header is in its text 12 times as a heading (see
+   [future work](future-work.md#running-headers-docling-leaves-in-the-text)).
 2. If the text layer is broken (unreadable characters, or a duplicated hidden layer:
    `parsing.ocr_max_*_ratio`), converts it again with full-page OCR, and keeps the OCR output only
    if it helps (`ocr_helps`, see [the audit](#audit-audit)).

@@ -74,3 +74,15 @@ The Run screen treats `full_data-v1.0` as read-only ([the UI](ui.md#the-finished
 - **Open points:**
   - Whether to key the rule on `data_dir` alone, or on the data folder's record naming `full_data-v1.0` as the run that built it (the finished study's folders have no record, so `data_dir` is the only thing to go by today).
   - What to do for a config that shares the folder on purpose (`weaviate.namespace: ""`).
+
+## Running headers Docling leaves in the text
+
+Found 2026-12-19, while writing `test_page_furniture_dropped`. Not fixed: any change to the parser parses the corpus again and makes `full_data-v1.0` stale.
+- **What:** Docling's layout model labels some running headers as body text, so they stay in `CanonicalDoc.text`:
+  - report_7 (28 pages): the first half of its header, "AFTER (G.A n°245025) - Deliverable 4.4.1.1", is a heading 10 times and the whole line twice, so it opens 12 sections of its own.
+  - report_129 (29 pages): its header, the report's title, is a paragraph of its own 8 times, and sits in 10 body paragraphs, at the page break they run across ("…a 47% human Creating an Enabling Environment … Sustainable Food Systems capital gap…").
+  - report_8 (78 pages): 4 blocks.
+  - A scan of both corpora (a line in the top or bottom 6% of at least half the pages, and a block that is a fragment of it) finds such blocks in 8 reports and 2 papers, 1–4 in most of them; a single one may also be the cover page's own line. The scan misses headers inside paragraphs, like report_129's.
+- **Why it matters:** a leaked heading opens a section, so the section chunker cuts there and the question generator sees it in the passage's section path. A header inside a paragraph is noise in that paragraph's chunks, their vectors and the questions drawn from them. Few documents are affected.
+- **Idea:** drop a body item whose text, digits ignored, is part of a furniture item of the same document (report_7's other pages hold the whole header line as `page_header`), or that repeats in the top or bottom margin of most pages. Cutting a header out of a paragraph is riskier: only an exact furniture line, at the page break.
+- **Needs:** a `PARSER_VERSION` bump, so every PDF is parsed again (32 min) and every later stage redone, in a data folder of its own; a report_7 case in `test_page_furniture_dropped`. A first step that changes no document: an `audit` check that flags the blocks repeating a running line.

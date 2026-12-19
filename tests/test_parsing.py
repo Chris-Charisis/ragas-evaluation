@@ -1,4 +1,5 @@
 """Invariants of CanonicalDoc (see parsing.CanonicalDoc docstring)."""
+import random
 import re
 from dataclasses import replace
 
@@ -8,8 +9,8 @@ from chunkeval.core.progress import track
 from chunkeval.core.schema import BodyRule
 from chunkeval.core.store import write_json
 from chunkeval.corpus import parsing
-from chunkeval.corpus.parsing import (Piece, assemble_doc, doc_id_clashes, ocr_helps, run, select_body,
-                                      title_has_prefix, title_matches)
+from chunkeval.corpus.parsing import (FRONT_MATTER_ID, SEPARATOR, Piece, assemble_doc, doc_id_clashes, ocr_helps,
+                                      run, select_body, title_has_prefix, title_matches, validate_doc)
 from chunkeval.qa.generation import qa_paths
 
 
@@ -203,24 +204,156 @@ def test_parse_reports_every_pdf_of_the_selected_corpora_after_the_limit(corpora
     assert steps == [("documents", 2), ("documents", 4), ("documents", 2)]
 
 
+# --- CanonicalDoc invariants ----------------------------------------------------------------------
+# `validate_doc` enforces them on every parse and load. Each test checks its invariant directly on
+# assembled documents, then that `validate_doc` refuses a document that breaks it.
+
+INVARIANT_CASES = {
+    "front matter before the first heading": [P("Title page"), P("Authors"), H("1. Introduction"), P("i")],
+    "no heading": [P("a"), P("b")],
+    "one block": [P("x")],
+    "headings only": [H("A"), H("A.1 B", 2), H("C")],
+    "a skipped level": [H("1. A"), H("1.1.1 Deep", 3), P("d"), H("1.2 B", 2), P("b"), H("2. C"), P("c")],
+    "a deep first heading": [H("Sub", 3), P("s"), H("Top"), P("t")],
+    "a heading last": [P("x"), H("1. Intro"), P("i"), H("Annex")],
+    "a heading without level": [Piece("heading", "No level"), P("x"), H("Sub", 2), P("y")],
+}
+
+
+def _random_pieces(rng: random.Random) -> list[Piece]:
+    """1-25 pieces as `clean_text` leaves them (single spaces, no blank ends); headings at random levels."""
+    pieces = []
+    for _ in range(rng.randint(1, 25)):
+        text = " ".join(rng.choice(["rice", "yield", "a", "2.1", "Sahel", "(a)"]) for _ in range(rng.randint(1, 8)))
+        if rng.random() < 0.35:
+            pieces.append(Piece("heading", text, level=rng.choice([None, 1, 2, 3, 4])))
+        else:
+            pieces.append(Piece(rng.choice(["paragraph", "list_item"]), text))
+    return pieces
+
+
+def _built_docs():
+    """(name, pieces, doc) for the cases above and 200 seeded random documents."""
+    rng = random.Random(0)
+    cases = [*INVARIANT_CASES.items(), *((f"random {i}", _random_pieces(rng)) for i in range(200))]
+    return [(name, pieces, assemble_doc("d", "papers", "t", pieces)) for name, pieces in cases]
+
+
+def _refused(doc, match, **changes):
+    """`validate_doc` raises on `doc` with `changes` (new blocks/sections lists) applied."""
+    with pytest.raises(ValueError, match=match):
+        validate_doc(replace(doc, **changes))
+
+
 def test_block_and_section_offsets_within_text():
-    """Every Block/Section has 0 <= start < end <= len(text)."""
-    pytest.skip("TODO(you)")
+    """Every Block/Section has 0 <= start < end <= len(text), and the offsets point at the right text:
+    a block at its piece, a section at its heading."""
+    for name, pieces, doc in _built_docs():
+        for x in [*doc.sections, *doc.blocks]:
+            assert 0 <= x.start < x.end <= len(doc.text), (name, x)
+        assert [doc.text[b.start:b.end] for b in doc.blocks] == [p.text for p in pieces], name
+        for s in doc.sections:
+            assert s.id == FRONT_MATTER_ID or doc.text.startswith(s.title, s.start), (name, s)
+
+    doc = assemble_doc("d", "papers", "t", INVARIANT_CASES["a skipped level"])
+    b, s = doc.blocks, doc.sections
+    _refused(doc, "empty or outside", blocks=[replace(b[0], end=b[0].start), *b[1:]])
+    _refused(doc, "empty or outside", blocks=[*b[:-1], replace(b[-1], end=len(doc.text) + 1)])
+    _refused(doc, "empty or outside", sections=[replace(s[0], start=-1), *s[1:]])
 
 
 def test_blocks_sorted_and_disjoint():
-    """Blocks are in reading order and never overlap."""
-    pytest.skip("TODO(you)")
+    """Blocks are in reading order and never overlap: they cover the text in piece order, with exactly one
+    SEPARATOR between two blocks and nothing else outside them."""
+    for name, _, doc in _built_docs():
+        assert doc.blocks[0].start == 0 and doc.blocks[-1].end == len(doc.text), name
+        for a, b in zip(doc.blocks, doc.blocks[1:]):
+            assert doc.text[a.end:b.start] == SEPARATOR, (name, a, b)
+
+    doc = assemble_doc("d", "papers", "t", INVARIANT_CASES["a skipped level"])
+    b = doc.blocks
+    _refused(doc, "out of order or overlapping", blocks=[b[1], b[0], *b[2:]])
+    _refused(doc, "out of order or overlapping", blocks=[b[0], replace(b[1], start=b[0].end - 1), *b[2:]])
 
 
 def test_section_contains_children():
-    """A section's range contains all of its child sections and blocks."""
-    pytest.skip("TODO(you)")
+    """A section's range contains all of its child sections and blocks, also those of its subsections,
+    and a block belongs to the innermost section around it."""
+    def outward(section, by_id):            # the section, its parent, ... up to the root
+        while section is not None:
+            yield section
+            section = by_id.get(section.parent_id)
+
+    for name, _, doc in _built_docs():
+        by_id = {s.id: s for s in doc.sections}
+        for child in doc.sections:
+            for s in outward(by_id.get(child.parent_id), by_id):
+                assert s.level < child.level and s.start <= child.start < child.end <= s.end, (name, s, child)
+        for b in doc.blocks:
+            for s in outward(by_id[b.section_id], by_id):
+                assert s.start <= b.start < b.end <= s.end, (name, s, b)
+            assert not any(c.parent_id == b.section_id and c.start <= b.start < c.end for c in doc.sections), (name, b)
+
+    doc = assemble_doc("d", "papers", "t", INVARIANT_CASES["a skipped level"])
+    s, b = doc.sections, doc.blocks                   # s1 "1. A" holds s2 "1.1.1 Deep" and s3 "1.2 B"
+    assert [x.parent_id for x in s] == [None, "s1", "s1", None]
+    _refused(doc, "section s3 not inside its parent s1", sections=[*s[:2], replace(s[2], end=s[3].end), s[3]])
+    _refused(doc, "not inside its section", blocks=[*b[:-1], replace(b[-1], section_id="s1")])
+    _refused(doc, "not inside its section", blocks=[*b[:-1], replace(b[-1], section_id="s9")])
 
 
-def test_page_furniture_dropped():
-    """Page headers/footers/page numbers from a real report PDF do not appear in text.
+# Two pages (0-based) of a corpus report, and its page furniture there as patterns, "{page}" = the printed page
+# number. Docling's layout model misses some furniture in other reports: it labels the first half of report_7's
+# running header a section_header on some pages, so the parsed report_7 (28 pages) has it 12 times as a heading.
+FURNITURE = {
+    "report_34": ([4, 5], [r"AgriSpin Deliverable 1\.4", r"(?m)^{page}$"]),         # header; page number alone
+    "report_112": ([4, 5], [r"Report of CIRAD mission", r"Land field mission, June 2019 {page}"]),   # footer + number
+}
 
-    Hint: pick one report you know has a running header and assert that string is absent.
-    """
-    pytest.skip("TODO(you)")
+
+@pytest.fixture(scope="module")
+def docling_on_cpu():
+    """`parse_pdf`'s converter on the CPU (DOCLING_DEVICE), so the offline tests never take the GPU: built once per
+    module and dropped at its end. Skips when Docling's models can't be loaded (offline before the first download)."""
+    from docling.datamodel.base_models import InputFormat
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("DOCLING_DEVICE", "cpu")
+        parsing._converter.cache_clear()
+        try:
+            try:
+                parsing._converter(False).initialize_pipeline(InputFormat.PDF)    # positional: parse_pdf's cache key
+            except OSError as e:
+                pytest.skip(f"Docling's models unavailable: {e}")
+            yield
+        finally:
+            parsing._converter.cache_clear()
+
+
+@pytest.mark.parametrize("stem", FURNITURE)
+def test_page_furniture_dropped(stem, docling_on_cpu, cfg, tmp_path):
+    """Page headers/footers/page numbers from a real report PDF do not appear in text: two pages of a corpus report,
+    copied to tmp_path and parsed by `parse_pdf`. Each pattern must be on each page of the copy first, or the test
+    would prove nothing. Skips without the corpus PDF."""
+    import pypdfium2 as pdfium
+
+    source = cfg.paths.corpora["reports"] / f"{stem}.pdf"
+    if not source.is_file():
+        pytest.skip(f"{source} not found: the corpus isn't on this machine")
+    pages, furniture = FURNITURE[stem]
+    excerpt = tmp_path / source.name
+    src, pdf = pdfium.PdfDocument(source), pdfium.PdfDocument.new()
+    try:
+        pdf.import_pages(src, pages)
+        pdf.save(excerpt)
+        layer = ["\n".join(" ".join(line.split()) for line in pdf[i].get_textpage().get_text_range().splitlines())
+                 for i in range(len(pdf))]
+    finally:
+        pdf.close()
+        src.close()
+
+    doc = parsing.parse_pdf(excerpt, "reports", cfg)
+    for page, page_text in zip(pages, layer):
+        for pattern in (p.replace("{page}", str(page + 1)) for p in furniture):
+            assert re.search(pattern, page_text), f"{pattern!r} not on page {page + 1} of {stem}: other pages needed"
+            assert not re.search(pattern, doc.text), f"{pattern!r} is in the text"
