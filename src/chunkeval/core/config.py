@@ -333,6 +333,13 @@ def config_path(cfg: Config) -> Path:
     return cfg.paths.runs_dir / cfg.run_id / "config.yaml"
 
 
+def estimate_path(cfg: Config) -> Path:
+    """<runs_dir>/<run_id>/ragas/estimate.json: the estimate of the last `eval` that got that far (written by
+    evaluation/ragas_eval.py). Here, and not there, so the UI can read it without importing ragas. Creates nothing,
+    so it can be computed for a run that has no folder yet."""
+    return cfg.paths.runs_dir / cfg.run_id / "ragas" / "estimate.json"
+
+
 def check_config(cfg: Config) -> ConfigDiff | None:
     """How `cfg` differs from the config its run recorded (`run_config_changes`), or None when the run
     recorded none. Writes nothing; logs the settings that aren't a change. `save_config` refuses on

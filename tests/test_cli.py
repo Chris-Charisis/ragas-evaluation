@@ -735,3 +735,63 @@ def test_a_stages_folder_that_cannot_be_made_does_not_stop_the_stage(how, config
     assert {"done": "stage parse done", "fails": "stage parse failed", "ctrl-c": "stage parse interrupted",
             "refused": "retrieval.k_max: 20 -> 10"}[how] in text
     assert progress._current is None
+
+
+# --------------------------------------------------------------------------------------
+# `chunkeval ui`
+# --------------------------------------------------------------------------------------
+
+@pytest.fixture
+def exec_calls(monkeypatch):
+    """Replace the exec of the Streamlit server: records (path, argv) and returns."""
+    calls = []
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: calls.append((path, argv)))
+    return calls
+
+
+def test_ui_starts_streamlit_on_this_computer_only_with_telemetry_off(exec_calls):
+    import sys
+    cli.main(["ui", "--config", "configs/smoke.yaml", "--port", "8600"])
+    (path, argv), = exec_calls
+    assert path == sys.executable and argv[:4] == [sys.executable, "-m", "streamlit", "run"]
+    assert Path(argv[4]).name == "app.py" and Path(argv[4]).parent.name == "ui" and Path(argv[4]).exists()
+    flags = dict(zip(argv[5:], argv[6:]))
+    assert flags["--server.address"] == "127.0.0.1"
+    assert flags["--server.port"] == "8600"
+    assert flags["--browser.gatherUsageStats"] == "false"            # telemetry off
+    assert flags["--server.showEmailPrompt"] == "false"              # nothing waits for a keyboard
+    assert flags["--server.fileWatcherType"] == "none"               # no re-import of ui/ that empties the registry
+    assert flags["--client.toolbarMode"] == "minimal"                # no Deploy button, no developer menu (Clear cache)
+    assert argv[-3:] == ["--", "--config", "configs/smoke.yaml"]     # the app's own arguments
+
+
+def test_ui_defaults_are_port_8501_and_the_default_config(exec_calls):
+    cli.main(["ui"])
+    argv = exec_calls[0][1]
+    assert argv[argv.index("--server.port") + 1] == "8501"
+    assert argv[-2:] == ["--config", "configs/default.yaml"]
+
+
+def test_ui_without_streamlit_says_how_to_start_it_and_exits_1(exec_calls, monkeypatch, capsys):
+    import importlib.util
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "streamlit" else real(name, *a))
+    with pytest.raises(SystemExit) as e:
+        cli.main(["ui"])
+    assert e.value.code == 1 and exec_calls == []
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "uv run --group ui chunkeval ui" in err
+
+
+def test_ui_is_no_stage_it_takes_no_lock_reads_no_config_and_writes_nothing(exec_calls, monkeypatch, tmp_path):
+    def not_called(*args, **kwargs):
+        raise AssertionError("a stage's step was taken")
+
+    monkeypatch.setattr(cli, "stage_lock", not_called)
+    monkeypatch.setattr(cli.config, "load_config", not_called)
+    monkeypatch.setattr(cli.config, "load_secrets", not_called)
+    monkeypatch.setattr(cli, "add_log_file", not_called)
+    monkeypatch.chdir(tmp_path)
+    cli.main(["ui", "--config", str(tmp_path / "missing.yaml")])    # not even looked at: the app does that
+    assert "ui" not in cli.STAGES
+    assert len(exec_calls) == 1 and list(tmp_path.iterdir()) == []

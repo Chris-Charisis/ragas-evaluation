@@ -56,6 +56,11 @@ chunkeval = "chunkeval.cli:main"  # `uv run chunkeval <command> --config configs
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    {include-group = "ui"},      # the offline tests run the UI's tests too, so they never skip silently
+]
+# The local UI (docs/ui.md): `uv run --group ui chunkeval ui`.
+ui = [
+    "streamlit>=1.68.0",
 ]
 
 [tool.pytest.ini_options]

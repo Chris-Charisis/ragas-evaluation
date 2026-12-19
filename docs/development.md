@@ -6,8 +6,12 @@ Module paths in these docs are relative to `src/chunkeval/`. The folders follow 
 
 ```
 src/chunkeval/
-├── cli.py              entry point, one subcommand per stage, and `status` (`uv run chunkeval …`)
+├── cli.py              entry point, one subcommand per stage, and `status` and `ui` (`uv run chunkeval …`)
 ├── status.py           `chunkeval status`: which stages are missing, partial, up to date, stale or unknown; reads only
+├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
+│   ├── app.py          the Streamlit entry: page config and `st.navigation`
+│   ├── run_page.py     the Run screen: draws only
+│   └── runner.py       launching and stopping stages, what is running, the launch records, new experiments; never imports streamlit
 ├── core/               shared by every stage, no pipeline logic
 │   ├── schema.py       pydantic models of configs/*.yaml (`Config`) and REPO_ROOT
 │   ├── config.py       load_config (with `extends`) / save_config (guarded), secrets from .env, collection_name
@@ -62,7 +66,9 @@ src/chunkeval/
 2. List it in the stage's entry in `cli.STAGES`.
 3. Add a keyword argument with the same name to that stage's `run`.
 
-`tests/test_cli.py` fails if these three steps don't match.
+`tests/test_cli.py` fails if these three steps don't match. The UI offers each option on its Run screen only when `ui/runner.py` says where it goes (`WIDGET_OPTIONS`, `BUTTON_OPTIONS` or `NOT_OFFERED`), and `tests/test_ui_runner.py` fails for an option in none of them: decide it there too.
+
+**`chunkeval ui`** is no stage, like `status`: it replaces the process with the Streamlit server running `ui/app.py` on 127.0.0.1, without its Deploy button and developer menu ([the UI](ui.md)), and takes no lock, writes no log file or run folder and needs no secrets.
 
 **Guarding a stage's output in the data folder:** give the stage's `cli.Stage` a `data_guard="module:function"`, a function called like `run` that returns the `data_record.DataChange`s the call would make and writes nothing. The same test checks that it accepts the stage's options. The stage itself writes its record, if it has none yet ([the guard](#the-guard-on-the-data-folder)).
 
@@ -337,7 +343,7 @@ How to run the tests, what each test file covers, and how to write new ones: [te
 ## Dependencies
 
 - **Declared directly** (2026-10-12): `numpy`, `pandas`, `pyarrow`, `scipy` and `tabulate`, which `analysis/` imports and which came only through other packages before. They were added with `uv add --no-sync` and installed with `uv sync --inexact`, which kept the extra CUDA libraries.
-- **Installed with uv:** all the pipeline libraries, plus pytest in the dev group, plus `chunkeval` itself in editable mode.
+- **Installed with uv:** all the pipeline libraries, plus pytest in the dev group, plus `chunkeval` itself in editable mode. **Streamlit** is in its own group, `ui` (`uv run --group ui chunkeval ui`), which the `dev` group includes, so `uv sync` installs it and the offline tests run the UI's tests instead of skipping them. Adding it (2026-12-19) added 9 packages to `uv.lock` and changed none of the installed ones.
   - **On a fresh clone,** run `uv sync`.
   - **On the existing `.venv`,** use `uv sync --inexact`. It also holds packages that aren't in the lockfile (CUDA 12 libraries left over from the torch upgrade), and a plain `uv sync` would uninstall them.
 - **ragas** is still 0.2.15. Upgrading changes its API, so read the migration notes first. `eval` uses its prompts, parsers and scoring code directly, and caches every judge call under the Ragas version, so an upgrade re-asks (and re-pays) every call; `tests/test_ragas_eval.py` checks the stage still matches Ragas' own metrics. Ragas 0.2.x sends usage data to its developers unless `RAGAS_DO_NOT_TRACK` is set: `ragas_eval.py` sets it before importing ragas.

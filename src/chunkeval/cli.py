@@ -1,4 +1,4 @@
-"""Command-line entry point: one subcommand per stage, and `status`.
+"""Command-line entry point: one subcommand per stage, and `status` and `ui`.
 
 Usage:  uv run chunkeval <command> [options] [--config configs/default.yaml] [-v]
    or:  uv run python -m chunkeval.cli <command> …
@@ -7,8 +7,11 @@ Examples:
         uv run chunkeval parse --corpus papers --limit 2      # smoke test on 2 PDFs
         uv run chunkeval parse                                # every corpus in the config
         uv run chunkeval status [--json]                      # which stages are done, stale or missing
+        uv run --group ui chunkeval ui [--port 8501]          # the local web UI (docs/ui.md)
 
 `status` is no stage and is not in STAGES: it only reads (status.py), so none of what follows happens for it.
+`ui` is no stage either: it replaces this process with the Streamlit server (ui/app.py), reachable from this computer
+only, and takes no lock, writes no log file, run folder or progress file and needs no secrets.
 
 What every stage gets from here, so stage code doesn't repeat it:
   1. config validated, secrets checked for this stage (fail in the first second);
@@ -41,7 +44,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import importlib.util
 import logging
+import os
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,7 +55,7 @@ from typing import Any, Callable
 
 from chunkeval.core import config, data_record, progress
 from chunkeval.core.lock import StageRunning, stage_lock
-from chunkeval.core.schema import Config
+from chunkeval.core.schema import REPO_ROOT, Config
 from chunkeval.core.store import run_dir
 
 log = logging.getLogger("chunkeval")
@@ -154,6 +160,12 @@ STATUS_HELP = ("Whether each stage's output is missing, partial, up to date, sta
                "files on disk now. Only reads: it writes nothing, takes no lock (so it works while a stage runs) "
                "and needs no secrets")
 
+UI_HELP = ("The local web UI: run and stop the stages from the browser. Serves 127.0.0.1 only, with Streamlit's "
+           "telemetry off. Needs the `ui` dependency group: uv run --group ui chunkeval ui. No stage: it takes no "
+           "lock and writes nothing")
+UI_NEEDS = "the UI needs streamlit: start it with `uv run --group ui chunkeval ui`"
+UI_ADDRESS = "127.0.0.1"
+
 
 def build_parser() -> argparse.ArgumentParser:
     # Options every stage has; `parents=` puts them after the subcommand: `chunkeval parse -v`.
@@ -180,6 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help=STATUS_HELP, description=STATUS_HELP, parents=[common])
     p.add_argument("--json", action="store_true",
                    help="print one JSON object (what the UI reads) instead of the text")
+    p = sub.add_parser("ui", help=UI_HELP, description=UI_HELP, parents=[common])
+    p.add_argument("--port", type=int, default=8501, help="the port to listen on (default: %(default)s)")
     return parser
 
 
@@ -273,11 +287,34 @@ def status_command(args: argparse.Namespace) -> None:
     print(json.dumps(report, indent=2) if args.json else status.render(report))
 
 
+def ui_command(args: argparse.Namespace) -> None:
+    """`chunkeval ui`: replace this process with the Streamlit server running ui/app.py, on 127.0.0.1 only, with
+    telemetry (and the email prompt, which would wait for a keyboard) off, and without Streamlit's Deploy button and
+    developer menu (a local tool: "Clear cache" there would also empty what the UI keeps) and with the file watcher
+    off (an edit under ui/ would make Streamlit import the modules again, with an empty registry of the processes the
+    UI started: restart `chunkeval ui` after changing its code). The config goes to the app after `--`.
+    No stage: no lock, secrets, log file, run folder or progress file. Without streamlit it says how to start it
+    and exits with code 1."""
+    if importlib.util.find_spec("streamlit") is None:
+        print(UI_NEEDS, file=sys.stderr)
+        raise SystemExit(1)
+    app = REPO_ROOT / "src" / "chunkeval" / "ui" / "app.py"
+    command = [sys.executable, "-m", "streamlit", "run", str(app),
+               "--server.address", UI_ADDRESS, "--server.port", str(args.port),
+               "--browser.gatherUsageStats", "false", "--server.showEmailPrompt", "false",
+               "--client.toolbarMode", "minimal", "--server.fileWatcherType", "none",
+               "--", "--config", args.config]
+    os.execv(command[0], command)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     setup_logging(args.verbose)
     if args.command == "status":
         status_command(args)
+        return
+    if args.command == "ui":
+        ui_command(args)
         return
     stage = STAGES[args.command]
 

@@ -1,0 +1,797 @@
+"""ui/run_page.py — the Run screen, with Streamlit's AppTest: the experiment selector, a row per stage, the busy rule
+on the buttons, Stop, a refused stage with its two choices, a new experiment, an estimate told from a finished
+evaluation, and the finished study as read-only.
+
+Offline, under tmp_path (`ui_configs`: the configs folder, runs and data are temp dirs). `chunkeval status` and the
+launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a stage or signals a process.
+"""
+import json
+import os
+import signal
+from pathlib import Path
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+
+import pytest
+import yaml
+from streamlit.testing.v1 import AppTest
+
+from chunkeval import cli
+from chunkeval.core import config, progress
+from chunkeval.core.lock import stage_lock
+from chunkeval.ui import run_page, runner
+
+
+def page_script(services):
+    from chunkeval.ui import run_page
+    run_page.render(services)
+
+
+class Fakes:
+    """Stands in for the status subprocess and the launcher, and keeps what the page asked of them."""
+
+    def __init__(self, report=None, error=None):
+        self.report, self.error = report, error
+        self.fetched = []
+        self.started = []
+        self.fail_start = None
+        self.record_error = None
+
+    def fetch(self, path):
+        self.fetched.append(path)
+        return runner.StatusResult(self.report, self.error)
+
+    def launch(self, cfg, stage, argv, options, registry):
+        if self.fail_start:
+            raise self.fail_start
+        self.started.append({"stage": stage, "argv": argv, "options": options, "run_id": cfg.run_id})
+        return runner.Launched(None, stage, cfg.run_id, 1, "t", argv, self.record_error)
+
+
+def report(run_id="exp-a", config_changes=None, warnings=(), **by_stage):
+    """A `chunkeval status --json` report: every stage missing, but for the ones given as (state, summary, details)."""
+    stages = []
+    for stage in runner.stages_shown():
+        state, summary, details = by_stage.get(stage.replace("-", "_"), ("missing", "nothing yet", []))
+        stages.append({"stage": stage, "state": state, "summary": summary, "details": details, "last_run": None})
+    return {"run_id": run_id, "config": "configs/default.yaml", "data_dir": "data", "checked": "2026-12-19T10:00:00",
+            "running": None, "config_changes": config_changes, "warnings": list(warnings), "stages": stages}
+
+
+@pytest.fixture
+def fakes():
+    return Fakes(report())
+
+
+@pytest.fixture
+def services(ui_configs, fakes, tmp_path):
+    ui_configs.write()
+    return runner.Services(runner.Registry(), configs_dir=ui_configs.configs_dir, prefix=["py", "-m", "chunkeval.cli"],
+                           status_fetcher=fakes.fetch, launcher=fakes.launch, data_root=tmp_path / "data_root")
+
+
+def open_page(services, **kwargs):
+    return AppTest.from_function(page_script, args=(services,), default_timeout=30).run()
+
+
+def shown(at):
+    """Every text of the page, one string: texts, markdown, captions, code, errors, warnings and infos."""
+    parts = [e.value for kind in (at.text, at.markdown, at.caption, at.code, at.error, at.warning, at.info) for e in kind]
+    return "\n".join(str(p) for p in parts)
+
+
+def run_buttons(at):
+    return [b for b in at.button if b.key.startswith(("run:", "estimate:"))]
+
+
+def write_record(cfg, stage, **fields):
+    record = {"stage": stage, "run_id": cfg.run_id, "pid": os.getpid(), "status": "done",
+              "started": "2026-12-19T10:00:00", "updated": "2026-12-19T10:00:05", "ended": "2026-12-19T10:00:05",
+              "log": "", "step": None, "done": 0, "skipped": 0, "total": 0, "step_started": None, "error": None,
+              **fields}
+    path = progress.stage_file(cfg, stage)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return record
+
+
+def write_launch(cfg, stage, pid, argv=None, options=None):
+    path = runner.launch_path(cfg, stage)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    argv = argv or ["py", "-m", "chunkeval.cli", stage, "--config", "c.yaml", "--limit", "2"]
+    path.write_text(json.dumps({"stage": stage, "run_id": cfg.run_id, "argv": argv, "options": options or {"limit": 2},
+                                "pid": pid, "started": "2026-12-19T10:00:00"}), encoding="utf-8")
+    return argv
+
+
+@contextmanager
+def locked(cfg, stage):
+    """This process holds the lock, as a stage would: the record's pid is ours, so a `running` record is believed."""
+    with stage_lock(cfg, stage):
+        yield
+
+
+class AliveProcess:
+    """A process that never ends, for the registry."""
+
+    def poll(self):
+        return None
+
+
+def live(registry, stage, run_id, pid, seconds_ago=1):
+    """A process this UI started `seconds_ago` seconds ago and that hasn't exited."""
+    started = (datetime.now() - timedelta(seconds=seconds_ago)).isoformat(timespec="seconds")
+    registry.add(runner.Launched(AliveProcess(), stage, run_id, pid, started, ["x"]))
+
+
+@pytest.fixture
+def kills(monkeypatch):
+    """Replaces `os.kill`: records the signals sent (the existence test, signal 0, is answered and not recorded)."""
+    calls = []
+    monkeypatch.setattr(runner.os, "kill", lambda pid, sig: calls.append((pid, sig)) if sig else None)
+    return calls
+
+
+# --------------------------------------------------------------------------------------
+# The selector and the rows
+# --------------------------------------------------------------------------------------
+
+def test_the_selector_lists_every_config_by_run_id_and_file_and_keeps_the_choice_in_the_url(services, ui_configs):
+    ui_configs.write("smoke", run_id="smoke")
+    at = open_page(services)
+    assert not at.exception
+    box = at.selectbox(key="experiment")
+    assert box.options == ["exp-a (default.yaml)", "smoke (smoke.yaml)"] and box.value == "default.yaml"
+    assert at.query_params["config"] == "default.yaml"
+    at.selectbox(key="experiment").select("smoke.yaml").run()
+    assert at.query_params["config"] == "smoke.yaml"
+    assert "run:smoke.yaml:parse" in [b.key for b in at.button]
+
+
+def test_a_reload_keeps_the_experiment_named_in_the_url(services, ui_configs):
+    ui_configs.write("smoke", run_id="smoke")
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    at.query_params["config"] = "smoke.yaml"
+    at.run()
+    assert at.selectbox(key="experiment").value == "smoke.yaml"
+
+
+def test_a_config_that_fails_to_load_shows_its_error_and_nothing_else(services, ui_configs, fakes):
+    (ui_configs.configs_dir / "default.yaml").write_text("run_id: x\nnot_a_setting: 1\n", encoding="utf-8")
+    at = open_page(services)
+    assert any("not_a_setting" in e.value for e in at.code)
+    assert any("can't be loaded" in e.value for e in at.error)
+    assert at.button == [] and fakes.fetched == []
+
+
+def test_there_is_a_row_for_every_stage_with_state_summary_and_details(services, fakes):
+    fakes.report = report(chunk=("unknown", "not checked", ["papers: nothing recorded how its chunks were made"]),
+                          parse=("up_to_date", "300 of 300 documents", []))
+    at = open_page(services)
+    assert [b.key for b in at.button if b.key.startswith("run:")] == [
+        f"run:default.yaml:{s}" for s in runner.stages_shown() if s != "eval"]
+    text = shown(at)
+    assert ":green[up to date]" in text and "300 of 300 documents" in text
+    assert ":violet[unknown]" in text                               # `unknown` comes with its reason:
+    assert "papers: nothing recorded how its chunks were made" in [t.value for t in at.text]
+    for stage in runner.stages_shown():
+        assert f"**{stage}**" in [m.value for m in at.markdown]
+
+
+def test_the_config_changes_and_warnings_are_at_the_top(services, fakes):
+    fakes.report = report(config_changes=["qa.critic_min_score: 4 -> 3"], warnings=["can't read the lock: nope"])
+    at = open_page(services)
+    warnings = [w.value for w in at.warning]
+    assert any("qa.critic_min_score: 4 -> 3" in w for w in warnings)
+    assert "can't read the lock: nope" in warnings
+
+
+def test_a_status_failure_shows_its_stderr_and_the_page_still_renders(services, ui_configs, fakes):
+    fakes.report, fakes.error = None, "Traceback: the config can't be loaded"
+    cfg = ui_configs.load()
+    write_record(cfg, "parse", status="failed", error="RuntimeError: boom")
+    at = open_page(services)
+    assert not at.exception
+    assert any("Traceback: the config can't be loaded" in c.value for c in at.code)
+    assert any("`chunkeval status` failed" in e.value for e in at.error)
+    assert "last run: failed 2026-12-19 10:00: RuntimeError: boom" in [t.value for t in at.text]   # from the progress file
+    assert ":gray[not checked]" in shown(at)
+    assert len(run_buttons(at)) == len(runner.stages_shown())       # the buttons are still there
+
+
+def test_status_is_fetched_when_first_shown_and_on_check_again_only(services, fakes):
+    at = open_page(services)
+    assert len(fakes.fetched) == 1
+    at.run()                                                         # the fragment's own refresh
+    assert len(fakes.fetched) == 1
+    at.button(key="again:default.yaml").click().run()
+    assert len(fakes.fetched) == 2
+
+
+def test_status_is_fetched_again_when_a_stage_that_was_running_ends(services, ui_configs, fakes):
+    cfg = ui_configs.load()
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    with locked(cfg, "answer"):
+        at.run()
+        assert len(fakes.fetched) == 1
+        at.run()
+        assert len(fakes.fetched) == 1                               # still running: not again
+    at.run()
+    assert len(fakes.fetched) == 2
+
+
+def test_the_status_of_an_experiment_off_screen_is_fetched_again_when_its_stage_ends(services, ui_configs, fakes):
+    """A stage of A runs, the user switches to B, it ends there, and A is shown again: A's status is fetched again."""
+    other = ui_configs.write("other", run_id="exp-b")
+    cfg_a = ui_configs.load()
+    default, smoke = ui_configs.configs_dir / "default.yaml", other
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    with locked(cfg_a, "answer"):
+        at.run()                                                    # A shown while its stage runs: fetched once
+        at.selectbox(key="experiment").select("other.yaml").run()   # B shown, A's stage still runs
+        assert fakes.fetched == [default, smoke]
+    at.run()                                                        # the stage has ended; B is on screen
+    assert fakes.fetched == [default, smoke]                        # B's own status is still good
+    at.selectbox(key="experiment").select("default.yaml").run()     # back to A: its status is from before the stage
+    assert fakes.fetched == [default, smoke, default]
+
+
+def test_the_wording_of_the_ui_uses_the_report_names():
+    """The chunking methods are fixed-size, sentence and section in what the UI writes; `character` and `recursive`
+    stay in the config, code and data."""
+    for module in (run_page, runner):
+        source = Path(module.__file__).read_text(encoding="utf-8").lower()
+        assert "recursive" not in source and "character" not in source
+
+
+def test_a_lock_that_cant_be_read_keeps_the_buttons_off_and_the_page_up(services, monkeypatch):
+    def refuse(cfg):
+        raise PermissionError("no access")
+
+    monkeypatch.setattr(runner.lock, "probe", refuse)
+    monkeypatch.setattr(progress, "probe", refuse)
+    at = open_page(services)
+    assert not at.exception
+    assert all(b.disabled for b in run_buttons(at))
+    assert any("the lock can't be read" in w.value for w in at.warning)
+
+
+# --------------------------------------------------------------------------------------
+# Running, progress and logs
+# --------------------------------------------------------------------------------------
+
+def test_a_running_stage_shows_its_progress_and_time_left(services, ui_configs):
+    cfg = ui_configs.load()
+    started = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    write_record(cfg, "answer", status="running", ended=None, started=started, step="answers", done=30, skipped=0,
+                 total=100, step_started=started)
+    with locked(cfg, "answer"):
+        at = open_page(services)
+    bar = at.get("progress")[0]
+    assert bar.value == 30
+    assert bar.text.startswith("answers 30/100, ~") and "left" in bar.text    # 10 min for 30: about 23 min left
+    assert ":blue[running]" in shown(at)
+    assert any(t.value.startswith("last run: running since") for t in at.text)
+
+
+def test_a_running_stage_without_a_step_yet_and_without_a_time_left(services, ui_configs):
+    cfg = ui_configs.load()
+    now = datetime.now().isoformat(timespec="seconds")
+    write_record(cfg, "answer", status="running", ended=None, started=now, step="answers", done=0, total=10,
+                 step_started=now)
+    with locked(cfg, "answer"):
+        at = open_page(services)
+    assert at.get("progress")[0].text == "answers 0/10, time left not known yet"
+    write_record(cfg, "answer", status="running", ended=None, started=now)
+    with locked(cfg, "answer"):
+        at = open_page(services)
+    assert at.get("progress")[0].text == "starting …"
+
+
+def test_a_killed_stage_shows_as_stopped_not_running(services, ui_configs):
+    cfg = ui_configs.load()
+    write_record(cfg, "answer", status="running", ended=None, pid=2 ** 22 + 1)
+    at = open_page(services)
+    assert at.get("progress") == []
+    assert any(t.value.startswith("last run: stopped") for t in at.text)
+
+
+def test_the_stages_own_log_is_shown_in_the_log_expander(services, ui_configs, tmp_path):
+    cfg = ui_configs.load()
+    log = tmp_path / "parse.log"
+    log.write_text("12:00:01 INFO parsed 2 documents\n", encoding="utf-8")
+    write_record(cfg, "parse", log=str(log))
+    at = open_page(services)
+    assert any("parsed 2 documents" in c.value for c in at.code)
+
+
+def test_the_console_is_shown_when_the_launch_has_no_progress_record_of_its_own(services, ui_configs):
+    cfg = ui_configs.load()
+    write_launch(cfg, "parse", pid=4242)
+    runner.console_path(cfg, "parse").write_text("can't start stage parse: another stage is running\n", encoding="utf-8")
+    write_record(cfg, "parse", pid=4000, log="", started="2026-12-19T09:00:00")   # an older run's: not this launch's
+    at = open_page(services)
+    assert any("can't start stage parse: another stage is running" in c.value for c in at.code)
+    assert any("ended without a log or progress file of its own" in c.value for c in at.caption)
+
+
+def test_a_run_from_a_terminal_after_a_launch_shows_its_own_log_not_the_old_console(services, ui_configs, tmp_path):
+    cfg = ui_configs.load()
+    write_launch(cfg, "parse", pid=4242)                            # started 10:00, ended without a record
+    runner.console_path(cfg, "parse").write_text("the old refusal\n", encoding="utf-8")
+    log = tmp_path / "terminal.log"
+    log.write_text("12:30:00 INFO parsed in a terminal\n", encoding="utf-8")
+    write_record(cfg, "parse", pid=5555, started="2026-12-19T12:00:00", log=str(log))
+    at = open_page(services)
+    assert any("parsed in a terminal" in c.value for c in at.code)
+    assert not any("the old refusal" in c.value for c in at.code)
+
+
+def test_a_row_follows_the_live_process_when_the_launch_record_is_an_older_ones(services, ui_configs):
+    """The new launch's record couldn't be written, so the disk holds the previous launch's (another pid). Once the
+    process has its own progress record the row says running, not starting."""
+    cfg = ui_configs.load()
+
+    class Alive:
+        def poll(self):
+            return None
+
+    services.registry.add(runner.Launched(Alive(), "answer", cfg.run_id, os.getpid(), "t", ["x"], "OSError: full"))
+    write_launch(cfg, "answer", pid=9999)                           # the previous launch's record
+    now = datetime.now().isoformat(timespec="seconds")
+    write_record(cfg, "answer", status="running", ended=None, started=now, step="answers", done=1, total=10,
+                 step_started=now)                                  # pid: ours, the live process
+    with locked(cfg, "answer"):
+        at = open_page(services)
+    assert ":blue[running]" in shown(at) and ":blue[starting]" not in shown(at)
+
+
+def test_a_launch_that_has_not_written_its_record_yet_shows_as_starting(services, ui_configs):
+    cfg = ui_configs.load()
+    live(services.registry, "parse", cfg.run_id, 4242)
+    write_launch(cfg, "parse", pid=4242)
+    at = open_page(services)
+    assert ":blue[starting]" in shown(at)
+    assert all(b.disabled for b in run_buttons(at))
+
+
+def test_another_runs_process_of_the_same_stage_does_not_make_this_row_starting(services, ui_configs):
+    cfg = ui_configs.load()
+    live(services.registry, "parse", "exp-b", 4242)                 # the same stage name, another experiment
+    at = open_page(services)
+    assert ":blue[starting]" not in shown(at) and ":blue[running]" not in shown(at)
+    assert any("stage parse of run exp-b is running" in w.value for w in at.warning)    # the busy rule still holds
+
+
+def test_the_old_refusal_is_not_shown_while_the_new_launch_is_starting(services, ui_configs):
+    """After Accept: the new launch's record has another pid than the refused record, which is not current any more."""
+    cfg = ui_configs.load()
+    refuse(cfg)                                                     # pid 4242
+    write_launch(cfg, "parse", pid=5555)
+    live(services.registry, "parse", cfg.run_id, 5555)
+    at = open_page(services)
+    assert ":blue[starting]" in shown(at)
+    assert REFUSAL not in [c.value for c in at.code]
+    assert not any("doesn't come from a start on this screen" in c.value for c in at.caption)
+    assert not [b for b in at.button if b.key.startswith("accept:")] and not at.text_input
+
+
+def test_a_process_that_outlives_the_start_window_without_a_record_is_running_not_starting(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)
+    live(services.registry, "parse", cfg.run_id, 5555, seconds_ago=run_page.START_WINDOW + 60)
+    at = open_page(services)
+    text = shown(at)
+    assert ":blue[running]" in text and ":blue[starting]" not in text
+    assert run_page.NO_RECORD_NOTE in [t.value for t in at.text]
+    assert REFUSAL not in [c.value for c in at.code]                # still the old record: not current
+    live(services.registry, "audit", cfg.run_id, 5556, seconds_ago=run_page.START_WINDOW - 20)
+    assert ":blue[starting]" in shown(open_page(services))          # within the window it is starting
+
+
+def test_an_unreadable_record_gets_a_note_that_does_not_claim_it_was_not_written(services, ui_configs, monkeypatch):
+    """`progress.read` raises when a record says running and the lock file can't be opened: the record exists, and
+    the row, past the start window, must not say that none was written."""
+    cfg = ui_configs.load()
+    live(services.registry, "parse", cfg.run_id, 5555, seconds_ago=run_page.START_WINDOW + 60)
+
+    def unreadable(cfg, stage):
+        raise PermissionError("no access to the lock file")
+
+    monkeypatch.setattr(progress, "read", unreadable)
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert any(t.startswith("can't read the last run: PermissionError") for t in texts)
+    assert ":blue[running]" in shown(at)
+    note = next(t for t in texts if t.startswith("No progress record"))
+    assert note == run_page.NO_RECORD_NOTE
+    assert "wasn't written" in note and "can't be read" in note and "has written no progress record" not in note
+
+
+def test_stopping_wins_over_starting(services, ui_configs, kills):
+    cfg = ui_configs.load()
+    live(services.registry, "parse", cfg.run_id, os.getpid())       # our own pid, so it "exists" for the stop wait
+    services.registry.mark_stopping(os.getpid(), "parse", cfg.run_id)
+    try:
+        at = open_page(services)
+        text = shown(at)
+        assert ":orange[stopping…]" in text and ":blue[starting]" not in text
+    finally:
+        services.registry._stopping.clear()
+
+
+# --------------------------------------------------------------------------------------
+# Starting a stage
+# --------------------------------------------------------------------------------------
+
+def test_run_starts_the_stage_with_the_options_set(services, fakes, ui_configs):
+    at = open_page(services)
+    at.multiselect(key="default.yaml:parse:corpora").select("papers")
+    at.number_input(key="default.yaml:parse:limit").set_value(2)
+    at.button(key="run:default.yaml:parse").click().run()
+    config_file = ui_configs.configs_dir / "default.yaml"
+    assert fakes.started == [{"stage": "parse", "run_id": "exp-a", "options": {"corpora": ["papers"], "limit": 2},
+                              "argv": ["py", "-m", "chunkeval.cli", "parse", "--config", str(config_file),
+                                       "--corpus", "papers", "--limit", "2"]}]
+    assert not at.exception
+
+
+def test_each_stage_offers_only_its_own_options(services):
+    at = open_page(services)
+    keys = {w.key for kind in (at.multiselect, at.number_input, at.checkbox) for w in kind}
+    expected = {f"default.yaml:{stage}:{option}" for stage in runner.stages_shown()
+                for option in runner.offered_options(stage)}
+    assert keys == expected
+    assert not any(k.endswith((":pilot", ":corpus", ":yes", ":dry_run")) for k in keys)
+
+
+def test_recreate_and_embedders_widgets_reach_the_argv(services, fakes, ui_configs):
+    at = open_page(services)
+    at.checkbox(key="default.yaml:index:recreate").check()
+    at.button(key="run:default.yaml:index").click().run()
+    at.multiselect(key="default.yaml:embed:embedders").select("bge_m3")
+    at.button(key="run:default.yaml:embed").click().run()
+    assert fakes.started[0]["argv"][-1] == "--recreate"
+    assert fakes.started[1]["argv"][-2:] == ["--embedder", "bge_m3"]
+
+
+def test_eval_has_no_run_button_only_estimate_cost(services, fakes):
+    at = open_page(services)
+    assert "run:default.yaml:eval" not in [b.key for b in at.button]
+    at.multiselect(key="default.yaml:eval:corpora").select("reports")
+    at.button(key="estimate:default.yaml:eval").click().run()
+    assert fakes.started[0]["stage"] == "eval"
+    assert fakes.started[0]["argv"][-3:] == ["--corpus", "reports", "--dry-run"]
+    assert fakes.started[0]["options"] == {"corpora": ["reports"], "dry_run": True}
+
+
+def test_a_start_that_fails_is_shown(services, fakes):
+    fakes.fail_start = OSError("no such interpreter")
+    at = open_page(services)
+    at.button(key="run:default.yaml:report").click().run()
+    assert any("Could not start report: OSError: no such interpreter" in e.value for e in at.error)
+
+
+# --------------------------------------------------------------------------------------
+# The busy rule and Stop
+# --------------------------------------------------------------------------------------
+
+def test_every_start_button_is_off_while_the_lock_is_held_and_the_page_says_why(services, ui_configs):
+    other = ui_configs.write("other", run_id="exp-b")
+    with locked(config.load_config(other), "answer"):
+        at = open_page(services)
+    assert len(run_buttons(at)) == len(runner.stages_shown())
+    assert all(b.disabled for b in run_buttons(at))
+    assert "The start buttons are off: stage answer of run exp-b is running." in [w.value for w in at.warning]
+    assert not [b for b in at.button if b.key.startswith("stop:")]    # another experiment's stage: no Stop here
+
+
+def test_the_buttons_are_off_while_a_started_process_lives_and_the_lock_is_free(services, ui_configs):
+    cfg = ui_configs.load()
+
+    class Alive:
+        def poll(self):
+            return None
+
+    services.registry.add(runner.Launched(Alive(), "embed", cfg.run_id, 4242, "t", ["x"]))
+    at = open_page(services)
+    assert all(b.disabled for b in run_buttons(at))
+    assert any("stage embed of run exp-a is running" in w.value for w in at.warning)
+
+
+def test_a_stop_button_is_in_the_row_of_the_stage_that_holds_the_lock(services, ui_configs, kills):
+    cfg = ui_configs.load()
+    with locked(cfg, "answer"):
+        at = open_page(services)
+        stops = [b.key for b in at.button if b.key.startswith("stop:")]
+        assert stops == ["stop:default.yaml:answer"]
+        assert "run:default.yaml:answer" not in [b.key for b in at.button]      # the row has Stop instead of Run
+        at.button(key="stop:default.yaml:answer").click().run()
+        assert kills == [(os.getpid(), signal.SIGINT)]                          # SIGINT, and nothing else
+        assert any("stopping" in m.value and "orange" in m.value for m in at.markdown)
+        assert "stop:default.yaml:answer" not in [b.key for b in at.button]
+        assert all(b.disabled for b in run_buttons(at))
+        assert any("stopping: waiting for stage answer of run exp-a to end" in w.value for w in at.warning)
+
+
+def test_a_terminal_stage_shows_stopping_until_its_process_has_exited(services, ui_configs, kills):
+    """After Stop the lock is free but the process (here: us, as the lock's holder) hasn't exited: the row says so."""
+    cfg = ui_configs.load()
+    with locked(cfg, "answer"):
+        at = open_page(services)
+        at.button(key="stop:default.yaml:answer").click().run()
+    at.run()                                                        # lock free, process still there
+    assert any("stopping" in m.value and "orange" in m.value for m in at.markdown)
+    assert not any(m.value == ":orange[stopped]" for m in at.markdown)
+    assert all(b.disabled for b in run_buttons(at))
+    assert any("stopping: waiting for the process to exit" in w.value for w in at.warning)
+
+
+def test_a_start_the_busy_rule_refuses_at_launch_time_is_said(services, fakes):
+    fakes.fail_start = runner.StageBusy("can't start report: stage answer of run exp-b is running")
+    at = open_page(services)
+    at.button(key="run:default.yaml:report").click().run()
+    assert any(e.value == "can't start report: stage answer of run exp-b is running" for e in at.error)
+
+
+def test_a_started_stage_whose_launch_record_failed_says_so(services, fakes):
+    fakes.record_error = "OSError: no space left"
+    at = open_page(services)
+    at.button(key="run:default.yaml:report").click().run()
+    assert any("launch record couldn't be written (OSError: no space left)" in w.value for w in at.warning)
+
+
+def test_the_page_uses_the_servers_registry_not_a_cache(monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "argv", ["app.py", "--config", "configs/smoke.yaml"])
+    svc = run_page.default_services()
+    assert svc.registry is runner.REGISTRY and svc.default_config.name == "smoke.yaml"
+
+
+def test_stop_is_not_offered_when_the_locks_details_cant_be_read(services, ui_configs):
+    import fcntl
+    cfg = ui_configs.load()
+    cfg.paths.runs_dir.mkdir(parents=True)
+    fd = os.open(cfg.paths.runs_dir / ".lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        at = open_page(services)
+    finally:
+        os.close(fd)
+    assert not [b for b in at.button if b.key.startswith("stop:")]
+    assert any("details can't be read from the lock file" in w.value for w in at.warning)
+    assert any("no Stop button" in c.value for c in at.caption)
+    assert all(b.disabled for b in run_buttons(at))
+
+
+def test_stop_that_the_lock_refuses_is_said(services, ui_configs, kills, monkeypatch):
+    cfg = ui_configs.load()
+    with locked(cfg, "answer"):
+        at = open_page(services)
+        monkeypatch.setattr(runner, "stop", lambda cfg, pid, registry: runner.StopResult(False, "process 1 doesn't "
+                                                                                              "hold the lock now"))
+        at.button(key="stop:default.yaml:answer").click().run()
+    assert any("doesn't hold the lock now" in w.value for w in at.warning)
+    assert kills == []
+
+
+# --------------------------------------------------------------------------------------
+# An estimate is not a finished evaluation
+# --------------------------------------------------------------------------------------
+
+def write_estimate(cfg, written, dry_run=True, over_cap=False):
+    path = config.estimate_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"written": written, "run_id": cfg.run_id, "dry_run": dry_run, "cost_usd": 9.1432,
+                                "calls": 12345, "max_cost_usd": 20.0, "over_cap": over_cap}), encoding="utf-8")
+
+
+def test_a_dry_run_shows_as_an_estimate_not_as_done(services, ui_configs):
+    cfg = ui_configs.load()
+    write_record(cfg, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:00:30")
+    write_estimate(cfg, "2026-12-19T10:00:20", over_cap=True)
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert "Estimate, nothing was judged: about $9.14 for 12,345 judge calls (cap $20.00), made 2026-12-19 10:00" in texts
+    assert "last run: estimate only (dry run), nothing was judged, 2026-12-19 10:00" in texts
+    assert not any(t.startswith("last run: done") for t in texts)
+    assert any("over the cost cap" in w.value for w in at.warning)
+
+
+def test_a_real_runs_done_record_stays_done(services, ui_configs):
+    cfg = ui_configs.load()
+    write_record(cfg, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:30:00")
+    write_estimate(cfg, "2026-12-19T10:00:20", dry_run=False)
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert any(t.startswith("last run: done 2026-12-19 10:30") for t in texts)
+    assert not any("Estimate" in t for t in texts)
+
+
+def test_an_estimate_written_before_the_record_started_does_not_relabel_it(services, ui_configs):
+    cfg = ui_configs.load()
+    write_record(cfg, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:30:00")
+    write_estimate(cfg, "2026-12-19T09:00:00")
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert any(t.startswith("last run: done") for t in texts) and not any("Estimate" in t for t in texts)
+
+
+# --------------------------------------------------------------------------------------
+# A refused stage
+# --------------------------------------------------------------------------------------
+
+REFUSAL = ("parse refused: the config differs from the one run exp-a recorded:\n"
+           "    embedding.cache_dir: 'data/embeddings' -> null\n"
+           "The folder data/parsed was built by run full_data-v1.0\n    parsing.heading_levels: 'font_size' -> 'flat'")
+
+
+def refuse(cfg, stage="parse", pid=4242):
+    write_record(cfg, stage, status="refused", pid=pid, error=REFUSAL)
+
+
+def test_a_refused_stage_shows_the_guards_text_and_both_choices(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)
+    write_launch(cfg, "parse", pid=4242)
+    at = open_page(services)
+    assert REFUSAL in [c.value for c in at.code]                      # as it is, in monospace
+    assert "accept:default.yaml:parse" in [b.key for b in at.button]
+    assert [b.label for b in at.button if b.label == "Start a new experiment"]
+    assert at.text_input(key="name:default.yaml:parse")
+    assert any("A new data folder starts empty, so every stage runs again from parse." in c.value for c in at.caption)
+
+
+def test_accept_runs_the_refused_launch_again_with_accept_config(services, fakes, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)
+    argv = write_launch(cfg, "parse", pid=4242)
+    at = open_page(services)
+    at.button(key="accept:default.yaml:parse").click().run()
+    assert fakes.started == [{"stage": "parse", "run_id": "exp-a", "argv": argv + ["--accept-config"],
+                              "options": {"limit": 2}}]
+
+
+def test_accept_is_not_offered_when_the_refusal_is_not_the_launch_on_record(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg, pid=4242)
+    write_launch(cfg, "parse", pid=9999)                              # another launch since
+    at = open_page(services)
+    assert "accept:default.yaml:parse" not in [b.key for b in at.button]
+    assert any("Run the stage from here once more to get the choice" in c.value for c in at.caption)
+    assert REFUSAL in [c.value for c in at.code]
+    assert at.text_input(key="name:default.yaml:parse")               # a new experiment is still possible
+
+
+def test_accept_is_not_offered_for_a_refusal_from_a_terminal(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)                                                       # no launch record at all
+    at = open_page(services)
+    assert "accept:default.yaml:parse" not in [b.key for b in at.button]
+
+
+def test_accept_is_off_while_a_stage_runs(services, ui_configs):
+    cfg = ui_configs.load()
+    other = ui_configs.write("other", run_id="exp-b")
+    refuse(cfg)
+    write_launch(cfg, "parse", pid=4242)
+    with locked(config.load_config(other), "answer"):
+        at = open_page(services)
+    assert at.button(key="accept:default.yaml:parse").disabled
+
+
+@pytest.mark.parametrize("stage, own", [("parse", True), ("chunk", True), ("embed", True), ("filter-qa", True),
+                                        ("index", False), ("retrieve", False), ("answer", False), ("eval", False)])
+def test_the_data_folder_checkbox_is_on_for_the_stages_with_a_data_guard(services, ui_configs, stage, own):
+    cfg = ui_configs.load()
+    refuse(cfg, stage)
+    at = open_page(services)
+    assert at.checkbox(key=f"own:default.yaml:{stage}").value is own
+    assert (cli.STAGES[stage].data_guard is not None) is own
+
+
+def submit(at, stage, name, own=None):
+    at.text_input(key=f"name:default.yaml:{stage}").set_value(name)
+    if own is not None:
+        at.checkbox(key=f"own:default.yaml:{stage}").set_value(own)
+    at.button(key="FormSubmitter:new:default.yaml:" + stage + "-Start a new experiment").click().run()
+
+
+def test_a_new_experiment_is_written_and_selected(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)
+    at = open_page(services)
+    submit(at, "parse", "size512-v1.0")
+    assert not at.exception, at.exception
+    made = ui_configs.configs_dir / "size512-v1.0.yaml"
+    assert yaml.safe_load(made.read_text(encoding="utf-8")) == {
+        "extends": "default.yaml", "run_id": "size512-v1.0", "paths": {"data_dir": "data/size512-v1.0"}}
+    assert at.selectbox(key="experiment").value == "size512-v1.0.yaml"       # the selector switched to it
+    assert at.query_params["config"] == "size512-v1.0.yaml"
+    assert "run:size512-v1.0.yaml:parse" in [b.key for b in at.button]
+
+
+def test_a_new_experiment_without_the_checkbox_has_no_data_dir(services, ui_configs):
+    refuse(ui_configs.load(), "retrieve")
+    at = open_page(services)
+    submit(at, "retrieve", "hybrid")
+    assert yaml.safe_load((ui_configs.configs_dir / "hybrid.yaml").read_text(encoding="utf-8")) == {
+        "extends": "default.yaml", "run_id": "hybrid"}
+
+
+@pytest.mark.parametrize("name, message", [("1bad", "isn't allowed"), ("exp a", "isn't allowed"),
+                                           ("default", "default.yaml exists"), ("smoke-id", "smoke.yaml has the run_id smoke-id"),
+                                           ("exp-a", "run folder")])
+def test_a_new_experiment_that_is_refused_says_why_and_writes_nothing(services, ui_configs, name, message):
+    refuse(ui_configs.load())
+    ui_configs.write("smoke", run_id="smoke-id")
+    before = sorted(p.name for p in ui_configs.configs_dir.iterdir())
+    at = open_page(services)
+    submit(at, "parse", name)
+    assert any(message in e.value for e in at.error)
+    assert sorted(p.name for p in ui_configs.configs_dir.iterdir()) == before
+    assert at.selectbox(key="experiment").value == "default.yaml"
+
+
+def test_a_new_experiment_is_refused_for_an_existing_run_folder_or_data_folder(services, ui_configs, tmp_path):
+    refuse(ui_configs.load())
+    (ui_configs.runs_dir / "has-runs").mkdir(parents=True)
+    (tmp_path / "data_root" / "has-data").mkdir(parents=True)
+    at = open_page(services)
+    submit(at, "parse", "has-runs")
+    assert any("run folder" in e.value for e in at.error)
+    submit(at, "parse", "has-data")
+    assert any("data folder" in e.value for e in at.error)
+    assert sorted(p.name for p in ui_configs.configs_dir.iterdir()) == ["default.yaml"]
+
+
+# --------------------------------------------------------------------------------------
+# The finished study is read-only
+# --------------------------------------------------------------------------------------
+
+def test_the_finished_study_has_no_buttons_no_widgets_and_gets_nothing_written(services, ui_configs, fakes, kills):
+    ui_configs.write("study", run_id=runner.READ_ONLY_RUNS[0])
+    study = ui_configs.load("study")
+    refuse(study)
+    write_launch(study, "parse", pid=4242)
+    write_record(study, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:00:30")
+    write_estimate(study, "2026-12-19T10:00:20")
+    fakes.report = report(run_id=study.run_id, chunk=("unknown", "not checked", ["nothing recorded how it was made"]))
+    ui_dir_before = sorted(p for p in (ui_configs.runs_dir / study.run_id).rglob("*"))
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    at.query_params["config"] = "study.yaml"
+    with locked(study, "answer"):
+        at.run()
+    assert not at.exception
+    assert [b.key for b in at.button] == ["again:study.yaml"]          # no Run, Estimate, Stop, Accept or Start
+    assert not at.multiselect and not at.number_input and not at.checkbox and not at.text_input
+    text = shown(at)
+    assert "finished study and is read-only" in text and "docs/ui.md" in text
+    assert "nothing recorded how it was made" in [t.value for t in at.text]    # state, details, last runs still show
+    assert REFUSAL in [c.value for c in at.code]
+    assert any(t.startswith("Estimate, nothing was judged") for t in [t.value for t in at.text])
+    assert not at.warning or not any("start buttons are off" in w.value for w in at.warning)
+    assert sorted((ui_configs.runs_dir / study.run_id).rglob("*")) == ui_dir_before
+    assert not (ui_configs.runs_dir / study.run_id / "ui" / "x").exists()
+    assert fakes.started == [] and kills == []
+
+
+def test_the_finished_study_never_gets_a_ui_folder(services, ui_configs):
+    ui_configs.write("study", run_id=runner.READ_ONLY_RUNS[0])
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    at.query_params["config"] = "study.yaml"
+    at.run()
+    at.button(key="again:study.yaml").click().run()
+    assert not (ui_configs.runs_dir / runner.READ_ONLY_RUNS[0]).exists()
+
+
+# --------------------------------------------------------------------------------------
+# The entry point
+# --------------------------------------------------------------------------------------
+
+def test_the_app_registers_the_run_page(services, monkeypatch):
+    monkeypatch.setattr(run_page, "default_services", lambda: services)
+    at = AppTest.from_file(str(Path(run_page.__file__).with_name("app.py")), default_timeout=30).run()
+    assert not at.exception, at.exception
+    assert [t.value for t in at.title] == ["Run"]
+    assert at.selectbox(key="experiment").value == "default.yaml"

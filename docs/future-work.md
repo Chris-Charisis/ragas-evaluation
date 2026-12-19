@@ -64,3 +64,13 @@ If a dense model is offloaded by accident, fix it in this order:
 4. Lower the context length, but only if the longest prompts still fit. A window that's too small truncates prompts silently.
 
 Offload that starts in the middle of a run shows up as a drop in the tokens/s that `chat_many` logs for each batch.
+
+## Locking the stages that write into the finished study's data folder (UI)
+
+The Run screen treats `full_data-v1.0` as read-only ([the UI](ui.md#the-finished-study-is-read-only)), decided 2026-12-19, but the rule goes by `run_id` only.
+- **What:** a config written by hand with another `run_id` and `paths.data_dir: data` (the finished study's data folder) gets the Run button for the stages that write there: `parse`, `chunk`, `embed`, `index`, `gen-qa` and `filter-qa`. For `parse`, `chunk`, `embed` and `filter-qa` the data folder's guard refuses first, as on the command line, but the screen then offers "Accept the change", which replaces the output. `index` and `gen-qa` have no such guard: they object (a `RuntimeError`, so the stage ends `failed`, not `refused`, and the screen offers no Accept) only when the existing collections or questions don't match the config, and skip or resume when they do. What the screen offers for them is the Recreate option, which is always among their options and deletes what they built. No config the UI makes can get there today: a new experiment extends the selected config and, for the stages with a data guard, defaults to a data folder of its own.
+- **Why:** one click on Accept (or on Recreate, with the box ticked) replaces the finished study's parsed documents, chunks, vectors or questions, which cost about 7 hours of local work and, for the questions, cannot be made again identically.
+- **Idea:** lock those stages in the UI when the config's `paths.data_dir` is the finished study's data folder (`data/`, with its `weaviate` namespace empty), as for a read-only run: no Run, Accept or Recreate option for them, and a note saying why, while the later stages (which write under `runs/<run_id>/` only) stay available.
+- **Open points:**
+  - Whether to key the rule on `data_dir` alone, or on the data folder's record naming `full_data-v1.0` as the run that built it (the finished study's folders have no record, so `data_dir` is the only thing to go by today).
+  - What to do for a config that shares the folder on purpose (`weaviate.namespace: ""`).

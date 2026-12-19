@@ -28,6 +28,7 @@ docker compose up -d               # Weaviate
 uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # offline tests, ~45 s
 uv run chunkeval --help            # the stages
 uv run chunkeval status            # which stages are up to date, stale or missing
+uv run --group ui chunkeval ui     # the local web page: run and stop the stages (docs/ui.md)
 ```
 
 ## Stages

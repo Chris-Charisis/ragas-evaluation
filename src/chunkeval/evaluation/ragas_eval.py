@@ -124,7 +124,7 @@ from ragas.prompt import PydanticPrompt
 from ragas.run_config import RunConfig
 
 from chunkeval.core import progress
-from chunkeval.core.config import Secrets, shown_path
+from chunkeval.core.config import Secrets, estimate_path, shown_path  # estimate_path: where the UI reads it too
 from chunkeval.core.llm import ollama_model_digest, unload_ollama_model
 from chunkeval.core.schema import Config, Price
 from chunkeval.core.store import append_jsonl, read_jsonl, run_dir, write_json, write_jsonl, write_table
@@ -751,12 +751,6 @@ def cost_totals(records: list[Record]) -> dict[str, Any]:
 def ragas_cache_path(cfg: Config) -> Path:
     """<paths.llm_cache_dir>/ragas_cache.jsonl: one cache for every run_id and data dir."""
     return cfg.paths.llm_cache_dir / "ragas_cache.jsonl"
-
-
-def estimate_path(cfg: Config) -> Path:
-    """<runs_dir>/<run_id>/ragas/estimate.json: the estimate of the last `eval` that got that far. Creates
-    nothing, so the UI and `chunkeval status` can compute it for a run that has no folder yet."""
-    return cfg.paths.runs_dir / cfg.run_id / "ragas" / "estimate.json"
 
 
 def details(qa: QAPair, a: Answer, judged: dict[str, Any]) -> dict[str, Any]:

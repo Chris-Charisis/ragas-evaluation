@@ -137,3 +137,33 @@ def cfg(tmp_path):
     config.paths.runs_dir = tmp_path / "runs"
     config.paths.llm_cache_dir = tmp_path / "llm_cache"
     return config
+
+
+class UIConfigs:
+    """A `configs/` folder in a temp dir for the UI's tests, with full configs whose data_dir, runs_dir and LLM caches
+    are temp dirs too (every one shares `runs_dir`, as the real ones do)."""
+
+    def __init__(self, tmp_path, raw_config: dict) -> None:
+        self.tmp_path = tmp_path
+        self.raw = raw_config
+        self.configs_dir = tmp_path / "configs"
+        self.configs_dir.mkdir()
+        self.runs_dir = tmp_path / "runs"
+
+    def write(self, name: str = "default", run_id: str = "exp-a", **paths) -> "Path":
+        raw = yaml.safe_load(yaml.safe_dump(self.raw))
+        raw["run_id"] = run_id
+        raw["paths"].update(data_dir=str(self.tmp_path / "data" / name), runs_dir=str(self.runs_dir),
+                            llm_cache_dir=str(self.tmp_path / "llm_cache"), **paths)
+        path = self.configs_dir / f"{name}.yaml"
+        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        return path
+
+    def load(self, name: str = "default"):
+        return load_config(self.configs_dir / f"{name}.yaml")
+
+
+@pytest.fixture
+def ui_configs(tmp_path, raw_config) -> UIConfigs:
+    """The configs folder the UI lists, in a temp dir: `ui_configs.write(name, run_id)` makes a config there."""
+    return UIConfigs(tmp_path, raw_config)
