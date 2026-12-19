@@ -531,14 +531,16 @@ def filter_settings(cfg: Config, critic: dict[str, Any]) -> dict[str, Any]:
             "dedup_cosine_threshold": cfg.qa.dedup_cosine_threshold}
 
 
-def critic_settings(cfg: Config, base_url: str | None) -> dict[str, Any]:
+def critic_settings(cfg: Config, base_url: str | None,
+                    ask: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     """The critic as `critic_key` and the provenance hold it: its config entry, the seed, CRITIC_VERSION and,
     on Ollama, the digest of the pulled model (None on OpenAI, where the dated model name is the pin). Asks
     the server at `base_url` for the digest: `requests.RequestException` when it can't be reached,
-    RuntimeError when the model isn't pulled."""
+    RuntimeError when the model isn't pulled. `ask`: what asks, called as `ask(base_url, model)`; the default is
+    `ollama_model_digest` (`chunkeval status` gives its own, which asks once per model)."""
     role = cfg.llm.qa_critic
     return {**role.model_dump(), "seed": cfg.seed, "version": CRITIC_VERSION,
-            "digest": ollama_model_digest(base_url, role.model) if role.provider == "ollama" else None}
+            "digest": (ask or ollama_model_digest)(base_url, role.model) if role.provider == "ollama" else None}
 
 
 def read_filter_provenance(cfg: Config) -> dict[str, dict[str, Any]]:
@@ -564,6 +566,21 @@ def delete_records(paths: dict[str, Path], corpora: list[str]) -> None:
             paths["provenance"].unlink()
 
 
+def unfiltered_pairs(raw_ids: dict[str, set[str]],
+                     filtered_ids: dict[str, set[str]]) -> dict[str, tuple[set[str], set[str]]]:
+    """The corpora whose pairs in raw.jsonl (`raw_ids`: corpus -> pair ids) aren't the ones filtered
+    (`filtered_ids`: those in filtered.jsonl and rejected.jsonl): corpus -> (the ids raw.jsonl has that no
+    filtered line has, the filtered ids raw.jsonl no longer has), in corpus order. Gen-qa ran for such a corpus
+    since it was filtered."""
+    changes = {}
+    for corpus in sorted(raw_ids.keys() | filtered_ids.keys()):
+        new, gone = raw_ids.get(corpus, set()) - filtered_ids.get(corpus, set()), \
+            filtered_ids.get(corpus, set()) - raw_ids.get(corpus, set())
+        if new or gone:
+            changes[corpus] = (new, gone)
+    return changes
+
+
 def carry_over(paths: dict[str, Path], raw: list[QAPair], corpora: list[str]) -> tuple[list[QAPair], list[QAPair]]:
     """The kept and the rejected pairs of every corpus outside `corpora`, as the last run wrote them.
     Warns for such a corpus whose pairs in raw.jsonl aren't the ones filtered: gen-qa ran for it since."""
@@ -577,11 +594,9 @@ def carry_over(paths: dict[str, Path], raw: list[QAPair], corpora: list[str]) ->
             raw_ids[qa.corpus].add(qa.id)
     for qa in kept + rejected:
         filtered_ids[qa.corpus].add(qa.id)
-    for corpus in sorted(raw_ids.keys() | filtered_ids.keys()):
-        new, gone = raw_ids[corpus] - filtered_ids[corpus], filtered_ids[corpus] - raw_ids[corpus]
-        if new or gone:
-            log.warning("%s: carried over as filtered last time, but raw.jsonl has %d pair(s) not filtered and lacks "
-                        "%d filtered one(s): run `chunkeval filter-qa --corpus %s`", corpus, len(new), len(gone), corpus)
+    for corpus, (new, gone) in unfiltered_pairs(raw_ids, filtered_ids).items():
+        log.warning("%s: carried over as filtered last time, but raw.jsonl has %d pair(s) not filtered and lacks "
+                    "%d filtered one(s): run `chunkeval filter-qa --corpus %s`", corpus, len(new), len(gone), corpus)
     return kept, rejected
 
 

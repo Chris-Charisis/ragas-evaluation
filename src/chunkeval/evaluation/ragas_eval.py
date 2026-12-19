@@ -100,7 +100,7 @@ import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 import numpy as np
 import openai
@@ -252,13 +252,15 @@ def judge_client(cfg: Config, secrets: Secrets) -> Any:
                               max_retries=cfg.ragas.max_retries)
 
 
-def judge_settings(cfg: Config, secrets: Secrets) -> dict[str, Any]:
+def judge_settings(cfg: Config, secrets: Secrets, ask: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     """Everything besides the prompt that decides a judge call: the judge's model and settings, the
-    seed, the Ragas version (its prompts and parsers), RAGAS_EVAL_VERSION, and an Ollama judge's digest."""
+    seed, the Ragas version (its prompts and parsers), RAGAS_EVAL_VERSION, and an Ollama judge's digest.
+    `ask`: what asks Ollama for the digest, called as `ask(base_url, model)`; the default is
+    `ollama_model_digest` (`chunkeval status` gives its own, which asks once per model)."""
     judge = cfg.llm.judge
     settings = {**judge.model_dump(), "seed": cfg.seed, "ragas": ragas.__version__, "version": RAGAS_EVAL_VERSION}
     if judge.provider == "ollama":
-        settings["digest"] = ollama_model_digest(secrets.ollama_base_url, judge.model)
+        settings["digest"] = (ask or ollama_model_digest)(secrets.ollama_base_url, judge.model)
     return settings
 
 
@@ -625,34 +627,60 @@ def sample_rows(cfg: Config, pairs: list[QAPair], answers: dict[str, dict[str, A
     return [(qa, answers[setup][qa.id]) for _, _, setup in setups(cfg) for qa in sample]
 
 
+class AnswerInputs(NamedTuple):
+    """What a corpus's answer files are compared with (`answer_file_problem`)."""
+    pairs: list[QAPair]          # the corpus's whole question set
+    prompt_sha256: str
+    titles_sha256: str
+    generator: dict[str, Any]    # answering.generator_settings without the digest
+
+
+def answer_inputs(cfg: Config, corpus: str, pairs: list[QAPair]) -> AnswerInputs:
+    """The current prompt, document titles and generator settings of a corpus's answers. The generator is
+    compared on its settings, not its Ollama digest: `eval` needs no Ollama."""
+    generator = {k: v for k, v in answering.generator_settings(cfg, None).items() if k != "digest"}
+    return AnswerInputs(pairs, answering.prompt_sha256(cfg), answering.titles_sha256(answering.doc_titles(cfg, corpus)),
+                        generator)
+
+
+def answer_file_problem(cfg: Config, corpus: str, setup: str, stored: dict[str, Any] | None, current: AnswerInputs,
+                        chunks_sha256: str | None = None) -> str | None:
+    """Why an answer file isn't the current one, as "<file> <reason>: run `chunkeval answer` first" reads it, or
+    None when it is. `stored`: its provenance (`stored_provenance`, None for a file that is missing). It is
+    made for other questions, retrieval, top_k, document titles or answer prompt than the current ones, or by
+    another generator, when `chunkeval answer` would redo it. `chunks_sha256`: the chunk file's hash, when the
+    caller has it already; else it is read (FileNotFoundError without the chunk file)."""
+    ok = stored is not None and stored.get("version") == answering.ANSWER_VERSION and \
+        stored.get("questions_sha256") == questions_sha256(current.pairs) and \
+        stored.get("prompt_sha256") == current.prompt_sha256 and stored.get("titles_sha256") == current.titles_sha256
+    if ok and setup != GOLD_PASSAGE:
+        sha = chunks_sha256 or variant_chunks(cfg, corpus, setup)[1]["chunks_sha256"]
+        ok = stored["top_k"] == cfg.retrieval.top_k and stored["retrieval"] == file_provenance(
+            cfg, cfg.embedding.primary, corpus, setup, sha, current.pairs)
+    if not ok:
+        return "is missing or older than the current questions, retrieval, document titles or answer prompt"
+    made_by = {k: v for k, v in (stored.get("generator") or {}).items() if k != "digest"}
+    if made_by != current.generator:
+        differs = sorted(k for k in made_by.keys() | current.generator.keys()
+                         if made_by.get(k) != current.generator.get(k))
+        return f"was answered by another generator ({', '.join(differs)} differ from the config's)"
+    return None
+
+
 def load_corpus_answers(cfg: Config, corpus: str, pairs: list[QAPair]) -> dict[str, dict[str, Answer]]:
     """setup -> question_id -> Answer for a corpus's whole question set `pairs`. Refuses an answer file
     that is missing or was made for other questions, retrieval, top_k, document titles or answer prompt
     than the current ones, or by another generator (what `chunkeval answer` would redo), so no row scores
     an answer to something else, or the answer of a generator the run no longer names. The generator is
-    compared on its settings (answering.generator_settings), not its Ollama digest: `eval` needs no Ollama."""
-    prompt_sha = answering.prompt_sha256(cfg)
-    titles_sha = answering.titles_sha256(answering.doc_titles(cfg, corpus))
-    generator = {k: v for k, v in answering.generator_settings(cfg, None).items() if k != "digest"}
+    compared on its settings (answering.generator_settings), not its Ollama digest: `eval` needs no Ollama.
+    The rule is `answer_file_problem`'s."""
+    current = answer_inputs(cfg, corpus, pairs)
     by_setup = {}
     for method, overlap, setup in setups(cfg):
         path = answer_path(cfg, corpus, setup)
-        stored = stored_provenance(path)
-        current = stored is not None and stored.get("version") == answering.ANSWER_VERSION and \
-            stored.get("questions_sha256") == questions_sha256(pairs) and stored.get("prompt_sha256") == prompt_sha \
-            and stored.get("titles_sha256") == titles_sha
-        if current and setup != GOLD_PASSAGE:
-            sha = variant_chunks(cfg, corpus, setup)[1]["chunks_sha256"]
-            current = stored["top_k"] == cfg.retrieval.top_k and stored["retrieval"] == file_provenance(
-                cfg, cfg.embedding.primary, corpus, setup, sha, pairs)
-        if not current:
-            raise RuntimeError(f"{path} is missing or older than the current questions, retrieval, document "
-                               f"titles or answer prompt: run `chunkeval answer` first")
-        made_by = {k: v for k, v in (stored.get("generator") or {}).items() if k != "digest"}
-        if made_by != generator:
-            differs = sorted(k for k in made_by.keys() | generator.keys() if made_by.get(k) != generator.get(k))
-            raise RuntimeError(f"{path} was answered by another generator ({', '.join(differs)} differ from the "
-                               f"config's): run `chunkeval answer` first")
+        problem = answer_file_problem(cfg, corpus, setup, stored_provenance(path), current)
+        if problem:
+            raise RuntimeError(f"{path} {problem}: run `chunkeval answer` first")
         by_setup[setup] = {a.question_id: a for a in load_answers(path)}
     return by_setup
 

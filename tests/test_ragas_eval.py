@@ -26,10 +26,11 @@ from chunkeval.core.config import Secrets
 from chunkeval.core.progress import step, track
 from chunkeval.core.store import read_jsonl, run_dir, write_jsonl
 from chunkeval.evaluation import ragas_eval
-from chunkeval.evaluation.answering import ABSTENTION_PHRASE, GOLD_PASSAGE, Answer
+from chunkeval.evaluation.answering import ABSTENTION_PHRASE, GOLD_PASSAGE, Answer, answer_path
 from chunkeval.evaluation.ragas_eval import (INPUT_FIELDS, METRICS, PROMPTS, ROW_KEY, CachedJudge, Judge, JudgeLLM,
                                             judge_row, judge_rows, judge_settings, judged_scores, ragas_cache_path,
                                             ragas_sample, rouge_l, sentences, token_f1)
+from chunkeval.evaluation.retrieval import stored_provenance, variant_chunks
 from chunkeval.qa.filtering import filter_paths
 from chunkeval.qa.generation import QAPair, load_pairs
 from test_answering import REPLICATES, answer, answers  # noqa: F401  (fixtures used below)
@@ -505,6 +506,85 @@ def test_answers_shown_another_title_are_refused(evaluated):
     with pytest.raises(RuntimeError, match="document titles .* run `chunkeval answer` first"):
         evaluate(cfg)
     assert client.prompts == []
+
+
+def answer_problem(cfg, setup, stored=..., pairs=None, **options):
+    """`answer_file_problem` of the answer file of `setup` (its stored provenance, unless given) against the current
+    inputs, made from `pairs` (the questions as they are, unless given)."""
+    pairs = pairs or load_pairs(filter_paths(cfg)["filtered"])
+    stored = stored_provenance(answer_path(cfg, "papers", setup)) if stored is ... else stored
+    return ragas_eval.answer_file_problem(cfg, "papers", setup, stored, ragas_eval.answer_inputs(cfg, "papers", pairs),
+                                          **options)
+
+
+STALE_ANSWERS = "is missing or older than the current questions, retrieval, document titles or answer prompt"
+
+
+def test_answer_file_problem_is_none_for_answers_made_from_the_current_inputs(evaluated):
+    cfg, _ = evaluated
+    for _, _, setup in ragas_eval.setups(cfg):
+        assert answer_problem(cfg, setup) is None
+    sha = variant_chunks(cfg, "papers", VARIANT)[1]["chunks_sha256"]
+    assert answer_problem(cfg, VARIANT, chunks_sha256=sha) is None
+
+
+@pytest.mark.parametrize("setup, change", [
+    (VARIANT, lambda stored: None),                                                    # no file, or no provenance
+    (VARIANT, lambda stored: stored | {"version": 0}),
+    (VARIANT, lambda stored: stored | {"questions_sha256": "0" * 64}),
+    (VARIANT, lambda stored: stored | {"prompt_sha256": "0" * 64}),
+    (VARIANT, lambda stored: stored | {"titles_sha256": "0" * 64}),
+    (VARIANT, lambda stored: stored | {"top_k": stored["top_k"] + 1}),
+    (VARIANT, lambda stored: stored | {"retrieval": stored["retrieval"] | {"chunks_sha256": "0" * 64}}),
+    (GOLD_PASSAGE, lambda stored: stored | {"prompt_sha256": "0" * 64}),
+])
+def test_answer_file_problem_says_the_answers_are_out_of_date(evaluated, setup, change):
+    cfg, _ = evaluated
+    stored = change(stored_provenance(answer_path(cfg, "papers", setup)))
+    assert answer_problem(cfg, setup, stored) == STALE_ANSWERS
+
+
+def test_answer_file_problem_compares_the_questions_the_titles_and_the_top_k_now(evaluated):
+    cfg, _ = evaluated
+    pairs = load_pairs(filter_paths(cfg)["filtered"])
+    pairs[0].question = "How many replicates did each Sahel site have?"
+    assert answer_problem(cfg, VARIANT, pairs=pairs) == answer_problem(cfg, GOLD_PASSAGE, pairs=pairs) == STALE_ANSWERS
+    cfg.retrieval.top_k += 1
+    assert answer_problem(cfg, VARIANT) == STALE_ANSWERS
+    assert answer_problem(cfg, GOLD_PASSAGE) is None                                  # no retrieval behind the gold passage
+
+
+def test_answer_file_problem_names_the_generator_settings_that_differ_and_not_the_digest(evaluated):
+    cfg, _ = evaluated
+    stored = stored_provenance(answer_path(cfg, "papers", VARIANT))
+    assert answer_problem(cfg, VARIANT, stored | {"generator": stored["generator"] | {"digest": "sha256:other"}}) is None
+    cfg.llm.rag_generator.temperature, cfg.llm.rag_generator.max_tokens = 0.7, 99
+    assert answer_problem(cfg, VARIANT) == ("was answered by another generator (max_tokens, temperature differ from "
+                                            "the config's)")
+
+
+def test_answer_file_problem_reads_the_chunk_file_only_when_it_is_not_given(evaluated):
+    cfg, _ = evaluated
+    sha = variant_chunks(cfg, "papers", VARIANT)[1]["chunks_sha256"]
+    (cfg.paths.data_dir / "chunks" / "papers" / f"{VARIANT}.jsonl").unlink()
+    assert answer_problem(cfg, VARIANT, chunks_sha256=sha) is None
+    with pytest.raises(FileNotFoundError):
+        answer_problem(cfg, VARIANT)
+    assert answer_problem(cfg, VARIANT, chunks_sha256="0" * 64) == STALE_ANSWERS
+    assert answer_problem(cfg, GOLD_PASSAGE) is None
+
+
+def test_judge_settings_ask_for_the_digest_of_an_ollama_judge_only(cfg):
+    """`ask` is what gets the digest (`chunkeval status` gives its own); a judge on OpenAI is never asked."""
+    asked = []
+    cfg.llm.judge.provider, cfg.llm.judge.model = "ollama", "gpt-oss:20b"
+    secrets = Secrets(ollama_base_url="http://ollama/v1")
+    settings = judge_settings(cfg, secrets, ask=lambda url, model: asked.append((url, model)) or "sha256:x")
+    assert asked == [("http://ollama/v1", "gpt-oss:20b")] and settings["digest"] == "sha256:x"
+    cfg.llm.judge.provider = "openai"
+    asked.clear()
+    assert "digest" not in judge_settings(cfg, secrets, ask=lambda url, model: asked.append(model))
+    assert asked == []
 
 
 # --- the inputs as a file -------------------------------------------------------------------------

@@ -287,7 +287,8 @@ refuse when a setting differs from the one that built their output in `data/`, w
 
 Run the stages in this order. Each one logs to the console and to `runs/<run_id>/logs/`, and can be
 re-run: it redoes only what is missing or out of date. Long stages are best run inside `tmux` or `screen`
-so a closed terminal doesn't stop them.
+so a closed terminal doesn't stop them. `uv run chunkeval status` shows which stages are done, stale or
+missing (it only reads, and works while a stage runs).
 
 The times are from the source machine (RTX 5070 Ti, 300 documents, 2026-10-20); "est." marks the one
 not measured on the full corpus yet.

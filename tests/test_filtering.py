@@ -208,6 +208,27 @@ def test_decide(cfg):
     assert decide(scores, cfg) == ["critic_groundedness: 2"]
 
 
+def test_critic_settings_ask_for_the_digest_of_an_ollama_critic_only(cfg):
+    """`ask` is what gets the digest (`chunkeval status` gives its own); a critic on OpenAI is never asked."""
+    asked = []
+    cfg.llm.qa_critic.provider = "ollama"
+    settings = filtering.critic_settings(cfg, "http://ollama/v1", ask=lambda url, model: asked.append((url, model)) or "sha256:x")
+    assert asked == [("http://ollama/v1", cfg.llm.qa_critic.model)] and settings["digest"] == "sha256:x"
+    cfg.llm.qa_critic.provider = "openai"
+    asked.clear()
+    assert filtering.critic_settings(cfg, "http://ollama/v1", ask=lambda url, model: asked.append(model))["digest"] is None
+    assert asked == []
+
+
+def test_unfiltered_pairs_name_the_new_and_the_gone_pairs_of_each_corpus():
+    """The corpora whose pairs in raw.jsonl aren't the ones filtered, in corpus order; the others are left out."""
+    raw = {"reports": {"r1", "r2"}, "papers": {"p1", "p2", "p3"}, "same": {"s1"}}
+    filtered = {"papers": {"p1", "p2"}, "reports": {"r1", "r2", "r0"}, "same": {"s1"}, "only_filtered": {"f1"}}
+    assert filtering.unfiltered_pairs(raw, filtered) == {"only_filtered": (set(), {"f1"}), "papers": ({"p3"}, set()),
+                                                         "reports": (set(), {"r0"})}
+    assert filtering.unfiltered_pairs({}, {}) == {}
+
+
 # --- de-duplication -------------------------------------------------------------------------------
 
 def bare(qid, corpus="papers"):
