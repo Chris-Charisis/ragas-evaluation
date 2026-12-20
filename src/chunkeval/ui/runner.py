@@ -21,8 +21,18 @@ A stage started in a terminal and stopped from here is waited for the same way (
 Stop (`stop`) sends SIGINT, only SIGINT, to the pid in the lock's details after a fresh `lock.probe` says that pid
 still holds the lock, for this run. It never signals anything else.
 
-Reads:  configs/*.yaml, runs/<run_id>/stages/<stage>.json (core/progress.py), the lock, runs/<run_id>/ragas/estimate.json,
-        the stages' log files, `chunkeval status --json` (a subprocess: `status.collect` loads torch)
+The paid stage, `eval` (plan item 2.2). The CLI never asks before it pays: `ragas_eval.run` pays whenever its own
+estimate is under `ragas.max_cost_usd`. So the confirmation is the UI's, and `launch` enforces it: a real `eval` starts
+only when `current_estimate` says that the last `eval` is an `eval --dry-run` started from this screen, that nothing
+else has run and no cost-deciding setting has changed since, that the argv is exactly that dry run's without
+`--dry-run` and `--accept-config` plus `--confirmed-usd <the amount shown>`, and that the estimate is the one the user
+saw (its `written` stamp). The stage itself then holds its own fresh estimate to that amount and refuses above it
+(plus a cent) before any judge call, which catches what no file here shows: a Ragas upgrade, a changed judge prompt
+or RAGAS_EVAL_VERSION, or a lost judge cache.
+
+Reads:  configs/*.yaml, runs/<run_id>/stages/<stage>.json (core/progress.py) and every other run's, the lock,
+        runs/<run_id>/ragas/estimate.json, the stages' log files, `chunkeval status --json` (a subprocess:
+        `status.collect` loads torch)
 Writes: runs/<run_id>/ui/<stage>.console.log and <stage>.json (not for a read-only run), configs/<name>.yaml (a new
         experiment, never over an existing file)
 Used by: ui/run_page.py
@@ -30,6 +40,7 @@ Used by: ui/run_page.py
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import signal
@@ -42,7 +53,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from chunkeval import cli, status
-from chunkeval.core import config, lock
+from chunkeval.core import config, lock, progress
 from chunkeval.core.schema import REPO_ROOT, Config
 from chunkeval.core.store import write_json
 
@@ -57,10 +68,10 @@ STATUS_TIMEOUT = 300                                    # seconds: Weaviate that
 
 # Where each option of `cli.OPTIONS` goes on the screen. tests/test_ui_runner.py fails when an option is in none of
 # these (a new option has to be decided here) or in two.
-WIDGET_OPTIONS = ("corpora", "embedders", "limit", "recreate")   # a widget in the stage's options
-BUTTON_OPTIONS = ("dry_run",)                                    # not a widget: `eval`'s "Estimate cost" button
-NOT_OFFERED = ("pilot",                    # paid: item 2.2
-               "corpus", "yes")            # remove-corpus stays command-line only
+WIDGET_OPTIONS = ("corpora", "embedders", "limit", "recreate", "pilot")   # a widget in the stage's options
+BUTTON_OPTIONS = ("dry_run", "confirmed_usd")                    # not widgets: `eval`'s "Estimate cost" button, and the
+                                                                 # amount the run button passes (what it showed)
+NOT_OFFERED = ("corpus", "yes")            # remove-corpus stays command-line only
 
 NAME_RULE = "starts with a letter and holds only letters, digits, - _ and ."
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
@@ -345,6 +356,11 @@ class StageBusy(RuntimeError):
     """A stage can't start now: the busy rule (`activity`) says why."""
 
 
+class EvalNotConfirmed(StageBusy):
+    """A paid `eval` can't start: there is no current estimate of the amount the user saw (`current_estimate`).
+    A `StageBusy`, so the page shows it like one."""
+
+
 def build_argv(stage: str, config_file: Path, options: dict[str, Any] | None = None,
                prefix: list[str] | None = None) -> list[str]:
     """`python -m chunkeval.cli <stage> --config <file> <options>`. `options` are `cli.OPTIONS` names; empty ones
@@ -362,18 +378,29 @@ def build_argv(stage: str, config_file: Path, options: dict[str, Any] | None = N
             argv += [arg for e in value or [] for arg in ("--embedder", e)]
         elif name == "limit" and value:
             argv += ["--limit", str(int(value))]
+        elif name == "pilot" and value:
+            argv += ["--pilot", str(int(value))]
         elif name == "recreate" and value:
             argv.append("--recreate")
         elif name == "dry_run" and value:
             argv.append("--dry-run")
+        elif name == "confirmed_usd" and value is not None:     # 0 is an amount: the "nothing to pay" buttons
+            argv += ["--confirmed-usd", repr(float(value))]
         elif value:
             raise ValueError(f"the screen offers no option {name}")
     return argv
 
 
-def accepted_argv(record: dict[str, Any]) -> list[str]:
-    """The argv of a refused launch, exactly, plus `--accept-config`."""
-    return [*record["argv"], "--accept-config"]
+def accepted_argv(record: dict[str, Any], stage: str | None = None) -> list[str]:
+    """The argv of a refused launch, exactly, plus `--accept-config`. For `eval` (`stage`) it is a dry run: `--dry-run`
+    is added when missing, so accepting a change never starts a paid run; the estimate it makes is what the user
+    confirms next."""
+    argv = list(record["argv"])
+    if stage == "eval":
+        argv = _without_confirmed(argv)
+        if "--dry-run" not in argv:
+            argv.append("--dry-run")
+    return [*argv, "--accept-config"]
 
 
 def ui_dir(cfg: Config) -> Path:
@@ -394,19 +421,25 @@ _LAUNCH_GUARD = threading.Lock()
 
 
 def launch(cfg: Config, stage: str, argv: list[str], options: dict[str, Any] | None,
-           registry: Registry) -> Launched:
+           registry: Registry, *, estimate_written: str | None = None) -> Launched:
     """Start `argv` in a session of its own, its output in the stage's console file, and write the launch record.
 
     Raises ReadOnlyRun for a read-only run, StageBusy when the busy rule holds *now* (checked again here, under a
     lock, not trusting what the page drew), both before anything is written, and OSError when the process can't
     start. The process is in the registry before the record is written, so a record that can't be written
-    (`Launched.record_error`) never leaves a running stage unwatched."""
+    (`Launched.record_error`) never leaves a running stage unwatched.
+
+    A real `eval` (no `--dry-run` in `argv`) pays, so it is checked here as well, next to the busy rule and before
+    anything is written: `EvalNotConfirmed` (a `StageBusy`) unless `current_estimate` holds, `argv` is exactly the
+    one it gives and `estimate_written` is the `written` of the estimate the user was shown."""
     if cfg.run_id in READ_ONLY_RUNS:
         raise ReadOnlyRun(f"run {cfg.run_id} is read-only: the UI starts nothing for it")
     with _LAUNCH_GUARD:
         busy = activity(cfg, registry).reason
         if busy:
             raise StageBusy(f"can't start {stage}: {busy}")
+        if stage == "eval" and "--dry-run" not in argv:
+            _confirmed(cfg, argv, estimate_written)
         folder = ui_dir(cfg)
         folder.mkdir(parents=True, exist_ok=True)
         with open(console_path(cfg, stage), "wb") as console:    # replaced at each launch; the child keeps its own fd
@@ -497,7 +530,218 @@ def dry_run_estimate(cfg: Config, record: dict[str, Any] | None) -> dict[str, An
         return None
     if not isinstance(estimate, dict) or estimate.get("dry_run") is not True:
         return None
-    return estimate if started <= written <= ended else None
+    try:
+        return estimate if started <= written <= ended else None
+    except TypeError:                       # a time with an offset next to one without: can't be compared, so not an estimate
+        return None
+
+
+# --------------------------------------------------------------------------------------
+# The paid run: when an estimate is current
+# --------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class EstimateCheck:
+    """Whether a paid `eval` may be offered, and what it would be."""
+    current: bool
+    reason: str | None = None               # why not, when `current` is False; says that a new estimate is needed
+    estimate: dict[str, Any] | None = None  # estimate.json, when `current`
+    argv: list[str] | None = None           # the paid run's argv, when `current`: the dry run's without --dry-run, --accept-config
+    options: dict[str, Any] | None = None   # its options: the dry run's without `dry_run`
+
+    @property
+    def nothing_to_evaluate(self) -> bool:
+        """The estimate covers no row (no chosen corpus has questions): there is nothing to run."""
+        return self.current and self.estimate["rows"] == 0
+
+    @property
+    def whole_table(self) -> bool:
+        """The estimate covers the whole table: no `--corpus` in the dry run (every corpus, the others would come from
+        the cache alone), no pilot (the whole sample), and at least one row. Only then does 0 calls to ask mean that
+        the table is complete."""
+        return (self.current and "--corpus" not in self.argv and "--pilot" not in self.argv
+                and self.estimate.get("pilot") is None and self.estimate["rows"] > 0)
+
+
+def _without_confirmed(argv: list[str]) -> list[str]:
+    """`argv` without `--confirmed-usd` and its value (also in the `--confirmed-usd=X` form)."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "--confirmed-usd":
+            skip = True
+        elif not a.startswith("--confirmed-usd="):
+            out.append(a)
+    return out
+
+
+def run_argv(argv: list[str], confirmed_usd: float | None = None) -> list[str]:
+    """The paid run's argv: the dry run's, without `--dry-run` (the point) and without `--accept-config` (the user
+    didn't click it for this run), so exactly the corpora and the pilot that were estimated; and, when
+    `confirmed_usd` is given, with `--confirmed-usd <that amount>`, the amount the button showed, which the stage
+    holds its own fresh estimate to. Any `--confirmed-usd` already in `argv` is dropped first."""
+    kept = [a for a in _without_confirmed(argv) if a not in ("--dry-run", "--accept-config")]
+    return kept if confirmed_usd is None else [*kept, "--confirmed-usd", repr(float(confirmed_usd))]
+
+
+def _stage_records_since(cfg: Config, ended: datetime) -> str | None:
+    """Why the estimate is not current because another stage has run since the dry run ended, or None. Every progress
+    record of every run under the runs folder counts but `eval`'s own of this run (the dry run itself): one that
+    started at or after `ended` (to the second, so the same second counts), one that can't be read, and one without
+    a readable `started` (also one whose time can't be compared with `ended`, as one with an offset), which is
+    "can't tell". A refused stage counts too."""
+    own = progress.stage_file(cfg, "eval")
+    for path in sorted(cfg.paths.runs_dir.glob("*/stages/*.json")):
+        if path == own:
+            continue
+        where = f"{path.parent.parent.name}/{path.stem}"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            since = datetime.fromisoformat(record["started"]) >= ended
+        except (OSError, ValueError, KeyError, TypeError):      # TypeError: a time with an offset can't be compared
+            return f"the record of {where} can't be read, so it isn't known whether a stage ran since the estimate"
+        if since:
+            return f"a stage ran since the estimate ({where}, started {record['started']})"
+    return None
+
+
+def _estimate_problem(cfg: Config, estimate: dict[str, Any]) -> str | None:
+    """Why estimate.json can't be used, or None: its fields are readable, and the judge, its price and the cap are the
+    config's now. `ragas.prices` and `ragas.max_cost_usd` are in `config.UNGUARDED`, so the stage's own guard doesn't
+    refuse a run after they change."""
+    try:
+        if (isinstance(estimate["calls"], bool) or not isinstance(estimate["calls"], int)
+                or isinstance(estimate["cost_usd"], bool) or not isinstance(estimate["cost_usd"], (int, float))
+                or not isinstance(estimate["written"], str) or not isinstance(estimate["over_cap"], bool)
+                or not isinstance(estimate["corpora"], list) or "price_per_mtok" not in estimate
+                or isinstance(estimate["rows"], bool) or not isinstance(estimate["rows"], int)
+                or not math.isfinite(estimate["cost_usd"]) or estimate["cost_usd"] < 0):
+            raise TypeError
+        judge, price, cap = estimate["judge"], estimate["price_per_mtok"], estimate["max_cost_usd"]
+    except (KeyError, TypeError):
+        return "estimate.json can't be read in full"
+    if judge != cfg.llm.judge.model:
+        return f"the judge changed since the estimate ({judge} -> {cfg.llm.judge.model})"
+    now = config.judge_price(cfg)
+    if price != (now.model_dump() if now else None):
+        return "the judge's price (ragas.prices) changed since the estimate"
+    if cap != cfg.ragas.max_cost_usd:
+        return f"the cost cap changed since the estimate (${cap} -> ${cfg.ragas.max_cost_usd})"
+    return None
+
+
+def _estimate_on_disk(cfg: Config) -> str:
+    """What estimate.json is, for the words of a reason: "missing", "unreadable" (not JSON, not an object, no
+    `dry_run` true or false, or a dry run's without a readable `written`), "dry run" (an estimate that isn't that of
+    eval's last run) or "real run" (readable, and it says `"dry_run": false`). Only the last is known to be a real
+    run: the files say nothing else about it."""
+    try:
+        estimate = json.loads(config.estimate_path(cfg).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError):
+        return "unreadable"
+    if not isinstance(estimate, dict) or not isinstance(estimate.get("dry_run"), bool):
+        return "unreadable"
+    if estimate["dry_run"] is False:
+        return "real run"
+    try:
+        datetime.fromisoformat(estimate["written"])
+    except (KeyError, TypeError, ValueError):
+        return "unreadable"
+    return "dry run"
+
+
+def current_estimate(cfg: Config) -> EstimateCheck:
+    """Whether the paid `eval` may be offered (plan item 2.2), judged from the files now. All of these must hold:
+
+    a. `eval`'s last progress record is a dry run's (`dry_run_estimate`);
+    b. that record was started from this screen: the launch record exists, its pid is the record's, and its argv has
+       `--dry-run`. An estimate made in a terminal gets no run button: the command it covered isn't known here;
+    c. no stage of any run has started since the dry run ended (`_stage_records_since`);
+    d. the estimate's judge, price and cap are the config's now (`_estimate_problem`).
+
+    No age limit: these cover what changes the cost (the judge cache only grows, which lowers it), and another
+    changed setting is refused by the stage's own run guard before anything is paid. The one function the page and
+    `launch` both use. Reads only."""
+    def no(reason: str) -> EstimateCheck:
+        return EstimateCheck(False, reason)
+
+    def again(reason: str) -> EstimateCheck:         # an estimate exists, but it can't be run from
+        return EstimateCheck(False, f"{reason}; estimate the cost again")
+
+    try:
+        record = progress.read(cfg, "eval")
+    except OSError as e:
+        return no(f"eval's last run can't be read ({type(e).__name__}: {e})")
+    if record is None:
+        return no("there is no estimate yet (eval has no run on record)")
+    if record.get("status") != "done":
+        return no(f"there is no estimate to run from: eval's last run {record.get('status')}; estimate the cost "
+                  "before running eval again")
+    estimate = dry_run_estimate(cfg, record)
+    if estimate is None:
+        on_disk = _estimate_on_disk(cfg)
+        if on_disk == "dry run":
+            return again("the estimate on disk isn't that of eval's last run")
+        if on_disk == "real run":
+            return no("eval's last run was a real run, so there is no estimate to run from; estimating is only "
+                      "needed to run eval again")
+        return again(f"eval's last run is done, but its estimate.json is {on_disk}" +
+                     (" (it can't be read in full)" if on_disk == "unreadable" else ""))
+    launched = read_launch(cfg, "eval")
+    if launched is None:
+        return again("this estimate wasn't started from this screen (no launch record), so what it covered isn't known")
+    if launched.get("pid") != record.get("pid"):
+        return again("this estimate wasn't started from this screen (the launch record is another run's), so what it "
+                     "covered isn't known")
+    if "--dry-run" not in launched["argv"]:
+        return again("the launch record isn't a dry run's")
+    problem = _estimate_problem(cfg, estimate)
+    if problem:
+        return again(problem)
+    try:
+        ended = datetime.fromisoformat(record["ended"])
+    except (KeyError, TypeError, ValueError):
+        return again("when the dry run ended can't be read")
+    since = _stage_records_since(cfg, ended)
+    if since:
+        return again(since)
+    options = launched.get("options")
+    options = options if isinstance(options, dict) else {}
+    options = {k: v for k, v in options.items() if k not in ("dry_run", "confirmed_usd")}
+    options = {**options, "confirmed_usd": float(estimate["cost_usd"])}       # what the button shows, and the stage holds to
+    return EstimateCheck(True, None, estimate, run_argv(launched["argv"], estimate["cost_usd"]), options)
+
+
+def _confirmed(cfg: Config, argv: list[str], estimate_written: str | None) -> None:
+    """`launch`'s check for a paid `eval`: raises EvalNotConfirmed unless the estimate is current, `argv` is the one
+    it gives and `estimate_written` is the estimate the user saw. Called under `_LAUNCH_GUARD`."""
+    check = current_estimate(cfg)
+    if not check.current:
+        raise EvalNotConfirmed(f"can't start eval: no current estimate: {check.reason}")
+    if argv != check.argv:
+        raise EvalNotConfirmed("can't start eval: its command isn't the one that was estimated")
+    if estimate_written != check.estimate["written"]:
+        raise EvalNotConfirmed("can't start eval: the estimate on screen isn't the current one; it was made again "
+                               "or replaced since the page was drawn")
+
+
+def amount_text(cost_usd: float) -> str:
+    """The amount to pay, as the run button says it: "about $9.14", and "less than $0.01" below one cent."""
+    return "less than $0.01" if cost_usd < 0.01 else f"about ${cost_usd:.2f}"
+
+
+def run_label(estimate: dict[str, Any]) -> str:
+    """The text of the paid run's button, which carries the amount (clicking it is the confirmation):
+    calls 0: every judge call is cached, nothing is paid; a judge with no price (not on OpenAI): nothing to pay;
+    else "Pay about $9.14 and run"."""
+    if estimate["calls"] == 0:
+        return "Run: every judge call is cached"
+    if estimate["price_per_mtok"] is None:
+        return "Run: local judge, nothing to pay"
+    return f"Pay {amount_text(estimate['cost_usd'])} and run"
 
 
 # --------------------------------------------------------------------------------------
@@ -550,5 +794,9 @@ class Services:
     def fetch_status(self, config_file: Path) -> StatusResult:
         return (self.status_fetcher or (lambda path: fetch_status(path, self.prefix)))(config_file)
 
-    def start(self, cfg: Config, stage: str, argv: list[str], options: dict[str, Any] | None) -> Launched:
-        return (self.launcher or launch)(cfg, stage, argv, options, self.registry)
+    def start(self, cfg: Config, stage: str, argv: list[str], options: dict[str, Any] | None,
+              estimate_written: str | None = None) -> Launched:
+        """Start a stage. `estimate_written` is for a paid `eval` only (`launch` checks it); the launcher gets it
+        only then."""
+        extra = {} if estimate_written is None else {"estimate_written": estimate_written}
+        return (self.launcher or launch)(cfg, stage, argv, options, self.registry, **extra)

@@ -1,6 +1,7 @@
 """ui/runner.py — what the Run screen does, without Streamlit: the argv of each option, which options get a widget,
 starting a stage in a process of its own (a real child, a small Python stand-in for the stage), Stop, the busy rule,
-what log to show, an estimate told from a finished run, the config of a new experiment and the status subprocess.
+what log to show, an estimate told from a finished run, when an estimate is current and what a paid `eval` needs to
+start (item 2.2), the config of a new experiment and the status subprocess.
 
 All offline, under tmp_path: the configs folder, runs and data are temp dirs (`ui_configs`), and nothing signals a
 process but the stand-in child the test started itself.
@@ -95,6 +96,9 @@ def start(ui_configs, registry, prefix, stage, **options):
     ("index", {"recreate": True, "limit": 2}, ["--limit", "2", "--recreate"]),
     ("index", {"recreate": False}, []),
     ("eval", {"corpora": ["papers"], "dry_run": True}, ["--corpus", "papers", "--dry-run"]),
+    ("eval", {"corpora": ["papers"], "pilot": 5, "dry_run": True}, ["--corpus", "papers", "--pilot", "5", "--dry-run"]),
+    ("eval", {"pilot": 20}, ["--pilot", "20"]),
+    ("eval", {"pilot": None, "dry_run": False}, []),
 ])
 def test_build_argv(stage, options, expected):
     argv = runner.build_argv(stage, Path("/x/c.yaml"), options, ["python", "-m", "chunkeval.cli"])
@@ -105,11 +109,14 @@ def test_build_argv_default_prefix_and_rejects_an_option_the_stage_lacks():
     assert runner.build_argv("report", Path("c.yaml"))[:3] == [sys.executable, "-m", "chunkeval.cli"]
     with pytest.raises(ValueError, match="no option"):
         runner.build_argv("report", Path("c.yaml"), {"limit": 2})
+    with pytest.raises(ValueError, match="no option"):
+        runner.build_argv("parse", Path("c.yaml"), {"pilot": 2})            # only `eval` has --pilot
 
 
 def test_built_argv_is_what_the_cli_parses():
     """The argv the screen builds is accepted by the CLI's own parser, for every option and stage."""
-    options = {"corpora": ["papers"], "embedders": ["bge_m3"], "limit": 2, "recreate": True, "dry_run": True}
+    options = {"corpora": ["papers"], "embedders": ["bge_m3"], "limit": 2, "recreate": True, "dry_run": True,
+               "pilot": 3}
     for stage, spec in cli.STAGES.items():
         if stage in ("remove-corpus",):
             continue
@@ -124,6 +131,16 @@ def test_accepted_argv_adds_the_flag_to_the_refused_argv():
     assert record["argv"][-1] == "2"                  # the record isn't changed
 
 
+def test_accepted_argv_of_a_refused_eval_is_a_dry_run():
+    """Accepting a change never starts a paid run: `--dry-run` is added when it is missing."""
+    paid = {"argv": ["py", "eval", "--config", "c.yaml", "--corpus", "papers", "--pilot", "5"]}
+    assert runner.accepted_argv(paid, "eval") == paid["argv"] + ["--dry-run", "--accept-config"]
+    dry = {"argv": [*paid["argv"], "--dry-run"]}
+    assert runner.accepted_argv(dry, "eval") == dry["argv"] + ["--accept-config"]          # not added twice
+    assert runner.accepted_argv(paid, "parse") == paid["argv"] + ["--accept-config"]       # other stages unchanged
+    assert "--dry-run" not in paid["argv"]
+
+
 def test_every_option_has_a_widget_a_button_or_is_not_offered():
     """A new option in `cli.OPTIONS` must be decided for the screen: a widget, a button, or not offered."""
     places = [runner.WIDGET_OPTIONS, runner.BUTTON_OPTIONS, runner.NOT_OFFERED]
@@ -131,13 +148,14 @@ def test_every_option_has_a_widget_a_button_or_is_not_offered():
     for stage in runner.stages_shown():
         for option in cli.STAGES[stage].options:
             assert option in runner.WIDGET_OPTIONS + runner.BUTTON_OPTIONS + runner.NOT_OFFERED, (stage, option)
-    assert {"pilot", "corpus", "yes"} == set(runner.NOT_OFFERED)
+    assert {"corpus", "yes"} == set(runner.NOT_OFFERED)
+    assert "pilot" in runner.WIDGET_OPTIONS
 
 
 def test_offered_options_are_the_stage_own():
     assert runner.offered_options("parse") == ["corpora", "limit"]
     assert runner.offered_options("embed") == ["corpora", "embedders"]
-    assert runner.offered_options("eval") == ["corpora"]              # `pilot` is not offered, `dry_run` is a button
+    assert runner.offered_options("eval") == ["corpora", "pilot"]     # `dry_run` is a button
     assert runner.offered_options("report") == []
     for stage in runner.stages_shown():
         assert set(runner.offered_options(stage)) <= set(cli.STAGES[stage].options)
@@ -150,6 +168,7 @@ def test_the_rows_are_the_stages_status_checks():
 
 def test_option_help_is_the_clis():
     assert "delete what this stage built before" in runner.option_help("recreate")
+    assert "a later full run reuses what the pilot paid for" in runner.option_help("pilot")
 
 
 # --------------------------------------------------------------------------------------
@@ -595,6 +614,452 @@ def test_only_a_done_eval_record_can_be_an_estimate(ui_configs):
 def test_the_estimate_path_is_one_for_ui_and_stage():
     from chunkeval.evaluation import ragas_eval
     assert ragas_eval.estimate_path is config.estimate_path
+
+
+def test_the_price_rule_is_one_for_ui_and_stage(ui_configs):
+    from chunkeval.evaluation import ragas_eval
+    from chunkeval.core.schema import Price
+    assert ragas_eval.judge_price is config.judge_price
+    ui_configs.write()
+    cfg = ui_configs.load()
+    assert config.judge_price(cfg) == cfg.ragas.prices[cfg.llm.judge.model] and isinstance(config.judge_price(cfg), Price)
+    cfg.llm.judge.provider = "ollama"                                # not on OpenAI: no price, whatever the model's name
+    assert config.judge_price(cfg) is None
+
+
+def test_the_runner_never_imports_ragas():
+    """The price rule and the estimate's path live in core/config.py for this: ragas is slow to import."""
+    code = ("import sys; import chunkeval.ui.runner; "
+            "bad = [m for m in sys.modules if m.split('.')[0] == 'ragas' or m == 'chunkeval.evaluation.ragas_eval']; "
+            "assert not bad, bad")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO_ROOT)
+    assert done.returncode == 0, done.stderr
+
+
+# --------------------------------------------------------------------------------------
+# The paid run: when an estimate is current, and what `launch` demands of a real `eval`
+# --------------------------------------------------------------------------------------
+
+STARTED, WRITTEN, ENDED = "2026-12-19T10:00:00", "2026-12-19T10:00:20", "2026-12-19T10:00:30"
+
+
+def estimate_fields(cfg, **fields):
+    """estimate.json as `ragas_eval.run` writes it, for the config's judge, price and cap."""
+    price = config.judge_price(cfg)
+    return {"written": WRITTEN, "run_id": cfg.run_id, "dry_run": True, "corpora": ["papers"], "pilot": None,
+            "rows": 100, "judge": cfg.llm.judge.model, "price_per_mtok": price.model_dump() if price else None,
+            "max_cost_usd": cfg.ragas.max_cost_usd, "over_cap": False, "cached_calls": 5, "calls": 1000,
+            "input_tokens": 1, "output_tokens": 1, "cost_usd": 9.1432, **fields}
+
+
+def make_current(ui_configs, prefix, pid=1234, **estimate):
+    """A dry run of `eval` that was started from the screen and is current: its done record, its estimate.json and its
+    launch record (the argv the screen built, with `prefix` as the command). Returns (cfg, the dry run's argv)."""
+    ui_configs.write()
+    cfg = ui_configs.load()
+    argv = runner.build_argv("eval", ui_configs.configs_dir / "default.yaml",
+                             {"corpora": ["papers"], "pilot": 5, "dry_run": True}, prefix)
+    write_record(cfg, "eval", pid=pid, started=STARTED, ended=ENDED)
+    path = config.estimate_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(estimate_fields(cfg, **estimate)), encoding="utf-8")
+    runner.ui_dir(cfg).mkdir(parents=True, exist_ok=True)
+    runner.launch_path(cfg, "eval").write_text(json.dumps({
+        "stage": "eval", "run_id": cfg.run_id, "argv": argv, "pid": pid, "started": STARTED,
+        "options": {"corpora": ["papers"], "pilot": 5, "dry_run": True}}), encoding="utf-8")
+    return cfg, argv
+
+
+def test_an_estimate_is_current_when_everything_holds(ui_configs, stand_in):
+    cfg, argv = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    assert check.current and check.reason is None
+    assert check.estimate["written"] == WRITTEN and check.estimate["calls"] == 1000
+    assert check.argv == [*stand_in, "eval", "--config", str(ui_configs.configs_dir / "default.yaml"),
+                          "--corpus", "papers", "--pilot", "5", "--confirmed-usd", "9.1432"]    # what the button shows
+    assert check.options == {"corpora": ["papers"], "pilot": 5, "confirmed_usd": 9.1432}   # the dry run's, without dry_run
+    assert argv[-1] == "--dry-run"                                        # the launch record's own argv isn't changed
+
+
+def test_a_stage_that_started_before_the_dry_run_ended_does_not_count(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    write_record(cfg, "answer", started="2026-12-19T10:00:29", ended="2026-12-19T10:00:29")     # before ended
+    write_record(cfg, "eval", pid=1234, started=STARTED, ended=ENDED)                          # eval's own: skipped
+    other = ui_configs.runs_dir / "other-run" / "stages"
+    other.mkdir(parents=True)
+    (other / "parse.json").write_text(json.dumps({"started": "2026-12-19T09:00:00"}), encoding="utf-8")
+    assert runner.current_estimate(cfg).current
+
+
+def test_a_dry_run_that_took_under_a_second_is_not_made_stale_by_its_own_record(ui_configs, stand_in):
+    """started == ended to the second: only the skipping of eval's own record keeps it from counting."""
+    cfg, _ = make_current(ui_configs, stand_in, written=STARTED)
+    write_record(cfg, "eval", pid=1234, started=STARTED, ended=STARTED)
+    assert runner.current_estimate(cfg).current
+
+
+def not_current(cfg, text, again=True):
+    """`again`: an estimate exists but can't be run from, so the reason says to estimate again; without one (none yet,
+    or the last run was a real one) it must not nudge toward another estimate."""
+    check = runner.current_estimate(cfg)
+    assert not check.current and check.argv is None and check.estimate is None
+    assert text in check.reason, check.reason
+    assert ("estimate the cost again" in check.reason) is again, check.reason
+
+
+def test_no_eval_record_is_not_current(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    progress.stage_file(cfg, "eval").unlink()
+    not_current(cfg, "there is no estimate yet", again=False)
+
+
+@pytest.mark.parametrize("status", ["failed", "stopped", "refused", "running"])
+def test_a_record_that_is_not_done_is_not_current(ui_configs, stand_in, status):
+    cfg, _ = make_current(ui_configs, stand_in)
+    write_record(cfg, "eval", pid=1234, status=status, started=STARTED, ended=ENDED if status != "running" else None)
+    # "running" without the lock reads as stopped
+    not_current(cfg, f"eval's last run {'stopped' if status == 'running' else status}; estimate the cost before running "
+                     "eval again", again=False)
+
+
+def test_a_real_run_or_an_estimate_that_is_not_the_records_is_not_current(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in, dry_run=False)             # a real run writes estimate.json too
+    not_current(cfg, "eval's last run was a real run, so there is no estimate to run from; estimating is only "
+                     "needed to run eval again", again=False)
+    cfg, _ = make_current(ui_configs, stand_in, written="2026-12-19T10:30:00")      # a later dry run's, outside the window
+    not_current(cfg, "the estimate on disk isn't that of eval's last run")
+
+
+def test_a_dry_run_whose_estimate_is_gone_is_not_called_a_real_run(ui_configs, stand_in):
+    """The files say "real run" only when estimate.json is readable and says `"dry_run": false`. After a done dry run
+    whose estimate.json is missing or can't be read, the reason says that, and to estimate again."""
+    cfg, _ = make_current(ui_configs, stand_in)
+    path = config.estimate_path(cfg)
+    path.unlink()
+    not_current(cfg, "eval's last run is done, but its estimate.json is missing")
+    assert "real run" not in runner.current_estimate(cfg).reason
+    good = json.dumps(estimate_fields(cfg))
+    no_written = {k: v for k, v in estimate_fields(cfg).items() if k != "written"}
+    for body in ("not json", "", "[1, 2]", "{}", '{"dry_run": "yes"}', json.dumps(no_written),
+                 json.dumps({**estimate_fields(cfg), "written": "yesterday"})):
+        path.write_text(body, encoding="utf-8")
+        not_current(cfg, "eval's last run is done, but its estimate.json is unreadable (it can't be read in full)")
+        assert "real run" not in runner.current_estimate(cfg).reason
+    path.write_text(good, encoding="utf-8")
+    assert runner.current_estimate(cfg).current                                       # nothing else was changed
+    path.write_text(json.dumps({k: v for k, v in estimate_fields(cfg, dry_run=False).items() if k != "written"}),
+                    encoding="utf-8")                                                  # a real run, readable
+    not_current(cfg, "was a real run", again=False)
+
+
+def test_an_estimate_made_in_a_terminal_is_not_current(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    runner.launch_path(cfg, "eval").unlink()
+    not_current(cfg, "wasn't started from this screen (no launch record)")
+
+
+def test_a_launch_record_of_another_process_is_not_current(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    record = json.loads(runner.launch_path(cfg, "eval").read_text(encoding="utf-8"))
+    runner.launch_path(cfg, "eval").write_text(json.dumps({**record, "pid": 999}), encoding="utf-8")
+    not_current(cfg, "the launch record is another run's")
+
+
+def test_a_launch_record_without_dry_run_is_not_current(ui_configs, stand_in):
+    cfg, argv = make_current(ui_configs, stand_in)
+    record = json.loads(runner.launch_path(cfg, "eval").read_text(encoding="utf-8"))
+    paid = [a for a in argv if a != "--dry-run"]
+    runner.launch_path(cfg, "eval").write_text(json.dumps({**record, "argv": paid}), encoding="utf-8")
+    not_current(cfg, "isn't a dry run's")
+
+
+@pytest.mark.parametrize("run, stage, started", [
+    ("exp-a", "answer", "2026-12-19T10:05:00"),            # this run, a stage ran after the dry run
+    ("exp-a", "report", "2026-12-19T10:00:30"),            # the same second the dry run ended
+    ("other-run", "parse", "2026-12-19T11:00:00"),         # another run in the same runs folder
+    ("other-run", "eval", "2026-12-19T10:00:31"),          # another run's eval
+])
+def test_a_stage_that_started_since_the_dry_run_ended_makes_it_stale(ui_configs, stand_in, run, stage, started):
+    cfg, _ = make_current(ui_configs, stand_in)
+    folder = ui_configs.runs_dir / run / "stages"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{stage}.json").write_text(json.dumps({"stage": stage, "status": "refused", "started": started}),
+                                          encoding="utf-8")                  # a refused stage counts too
+    not_current(cfg, f"a stage ran since the estimate ({run}/{stage}")
+
+
+@pytest.mark.parametrize("body", ["not json", "[1, 2]", "{}", '{"started": "yesterday"}', '{"started": null}', ""])
+def test_a_record_that_cannot_be_read_counts_as_cant_tell(ui_configs, stand_in, body):
+    cfg, _ = make_current(ui_configs, stand_in)
+    folder = ui_configs.runs_dir / "other-run" / "stages"
+    folder.mkdir(parents=True)
+    (folder / "chunk.json").write_text(body, encoding="utf-8")
+    not_current(cfg, "the record of other-run/chunk can't be read")
+
+
+def test_a_changed_judge_price_or_cap_is_not_current(ui_configs, stand_in):
+    """`ragas.prices` and `ragas.max_cost_usd` are unguarded, so the run guard wouldn't refuse the paid run."""
+    from chunkeval.core.schema import Price
+    cfg, _ = make_current(ui_configs, stand_in)
+    cfg.llm.judge.model = "gpt-4.1-mini-2025-04-14"                       # another model, which has a price too
+    not_current(cfg, "the judge changed")
+    cfg = ui_configs.load()
+    cfg.ragas.prices[cfg.llm.judge.model] = Price(input=1.0, output=2.0)
+    not_current(cfg, "the judge's price (ragas.prices) changed")
+    cfg = ui_configs.load()
+    cfg.ragas.max_cost_usd = cfg.ragas.max_cost_usd + 1
+    not_current(cfg, "the cost cap changed")
+    cfg = ui_configs.load()
+    cfg.llm.judge.provider = "ollama"                                     # no price now, the estimate had one
+    not_current(cfg, "the judge's price")
+    assert runner.current_estimate(ui_configs.load()).current              # nothing changed in the files
+
+
+def test_an_estimate_without_a_price_matches_a_judge_not_on_openai(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    estimate = json.loads(config.estimate_path(cfg).read_text(encoding="utf-8"))
+    cfg.llm.judge.provider = "ollama"
+    config.estimate_path(cfg).write_text(json.dumps({**estimate, "price_per_mtok": None, "cost_usd": 0}), encoding="utf-8")
+    assert runner.current_estimate(cfg).current
+
+
+@pytest.mark.parametrize("drop", ["judge", "price_per_mtok", "max_cost_usd", "calls", "cost_usd", "over_cap", "corpora",
+                                  "rows"])
+def test_an_estimate_missing_a_field_is_not_current(ui_configs, stand_in, drop):
+    cfg, _ = make_current(ui_configs, stand_in)
+    estimate = json.loads(config.estimate_path(cfg).read_text(encoding="utf-8"))
+    del estimate[drop]
+    config.estimate_path(cfg).write_text(json.dumps(estimate), encoding="utf-8")
+    not_current(cfg, "estimate.json can't be read in full")
+
+
+@pytest.mark.parametrize("started", ["2026-12-19T11:00:00+00:00", "2026-12-19T11:00:00Z", "2026-12-19T09:00:00-02:00"])
+def test_a_record_with_a_time_zone_counts_as_cant_tell_and_breaks_nothing(ui_configs, stand_in, registry, started):
+    """A time with an offset can't be compared with the dry run's: it is "can't tell", not a crash of the page or of
+    `launch`."""
+    cfg, _ = make_current(ui_configs, stand_in)
+    folder = ui_configs.runs_dir / "other-run" / "stages"
+    folder.mkdir(parents=True)
+    (folder / "chunk.json").write_text(json.dumps({"started": started}), encoding="utf-8")
+    not_current(cfg, "the record of other-run/chunk can't be read")
+    with pytest.raises(runner.EvalNotConfirmed, match="can't be read"):
+        runner.launch(cfg, "eval", [*stand_in, "eval"], {}, registry, estimate_written=WRITTEN)
+
+
+@pytest.mark.parametrize("record_times, written", [
+    ({"started": "2026-12-19T10:00:00+00:00", "ended": "2026-12-19T10:00:30+00:00"}, "2026-12-19T10:00:20"),
+    ({"started": "2026-12-19T10:00:00", "ended": "2026-12-19T10:00:30"}, "2026-12-19T10:00:20+00:00"),
+    ({"started": "2026-12-19T10:00:00", "ended": "2026-12-19T10:00:30+01:00"}, "2026-12-19T10:00:20"),
+])
+def test_an_estimate_and_a_record_that_cant_be_compared_are_not_an_estimate(ui_configs, record_times, written):
+    ui_configs.write()
+    cfg = ui_configs.load()
+    record = write_record(cfg, "eval", **record_times)
+    write_estimate(cfg, written)
+    assert runner.dry_run_estimate(cfg, record) is None                 # no TypeError
+
+
+def test_zero_calls_mean_a_complete_table_only_for_the_whole_table(ui_configs, stand_in):
+    """A pilot covers its questions only, `--corpus` its corpora only (the others come from the cache and are left out
+    of the table when a call is missing), and 0 rows covers nothing."""
+    cfg, argv = make_current(ui_configs, stand_in, calls=0, cost_usd=0.0, pilot=None)
+    record = json.loads(runner.launch_path(cfg, "eval").read_text(encoding="utf-8"))
+
+    def with_argv(args, **estimate):
+        runner.launch_path(cfg, "eval").write_text(json.dumps({**record, "argv": args}), encoding="utf-8")
+        path = config.estimate_path(cfg)
+        path.write_text(json.dumps({**estimate_fields(cfg, calls=0, cost_usd=0.0, pilot=None), **estimate}),
+                        encoding="utf-8")
+        return runner.current_estimate(cfg)
+
+    base = argv[:argv.index("--corpus")]                                   # python -m ... eval --config <file>
+    whole = with_argv([*base, "--dry-run"])
+    assert whole.current and whole.whole_table and not whole.nothing_to_evaluate
+    pilot = with_argv([*base, "--pilot", "5", "--dry-run"], pilot=5)
+    assert pilot.current and not pilot.whole_table and not pilot.nothing_to_evaluate
+    subset = with_argv([*base, "--corpus", "papers", "--dry-run"])
+    assert subset.current and not subset.whole_table
+    empty = with_argv([*base, "--dry-run"], rows=0, corpora=[])
+    assert empty.current and empty.nothing_to_evaluate and not empty.whole_table
+    stale = runner.EstimateCheck(False, "x")
+    assert not stale.whole_table and not stale.nothing_to_evaluate
+
+
+def test_the_paid_argv_carries_the_amount_the_button_shows(ui_configs, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in, cost_usd=0.0, calls=0)
+    check = runner.current_estimate(cfg)
+    assert check.argv[-2:] == ["--confirmed-usd", "0.0"] and check.options["confirmed_usd"] == 0.0     # 0 is an amount
+    assert runner.run_label(check.estimate) == "Run: every judge call is cached"
+    cfg, _ = make_current(ui_configs, stand_in, cost_usd=0.0042)
+    assert runner.current_estimate(cfg).argv[-2:] == ["--confirmed-usd", "0.0042"]
+    assert cli.build_parser().parse_args(runner.current_estimate(cfg).argv[1 + len(stand_in) - 1:]).confirmed_usd == 0.0042
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -1.0])
+def test_an_estimate_whose_cost_is_no_amount_is_not_current(ui_configs, stand_in, cost):
+    cfg, _ = make_current(ui_configs, stand_in)
+    estimate = json.loads(config.estimate_path(cfg).read_text(encoding="utf-8"))
+    config.estimate_path(cfg).write_text(json.dumps({**estimate, "cost_usd": cost}), encoding="utf-8")   # NaN, Infinity
+    not_current(cfg, "estimate.json can't be read in full")
+
+
+def test_run_argv_and_accepted_argv_drop_any_confirmed_amount():
+    dry = ["py", "eval", "--config", "c.yaml", "--confirmed-usd", "3.0", "--pilot", "5", "--dry-run", "--accept-config"]
+    assert runner.run_argv(dry) == ["py", "eval", "--config", "c.yaml", "--pilot", "5"]
+    assert runner.run_argv(dry, 0.0) == ["py", "eval", "--config", "c.yaml", "--pilot", "5", "--confirmed-usd", "0.0"]
+    assert runner.run_argv(["py", "eval", "--confirmed-usd=3"], 1.5) == ["py", "eval", "--confirmed-usd", "1.5"]
+    paid = {"argv": ["py", "eval", "--config", "c.yaml", "--corpus", "papers", "--confirmed-usd", "9.14"]}
+    assert runner.accepted_argv(paid, "eval") == ["py", "eval", "--config", "c.yaml", "--corpus", "papers",
+                                                  "--dry-run", "--accept-config"]          # a dry run, no amount
+    assert paid["argv"][-1] == "9.14"                                                       # the record isn't changed
+    assert runner.accepted_argv(paid, "parse") == [*paid["argv"], "--accept-config"]        # other stages unchanged
+
+
+def test_build_argv_maps_the_confirmed_amount():
+    argv = runner.build_argv("eval", Path("c.yaml"), {"pilot": 2, "confirmed_usd": 9.1432}, [])
+    assert argv == ["eval", "--config", "c.yaml", "--pilot", "2", "--confirmed-usd", "9.1432"]
+    assert runner.build_argv("eval", Path("c.yaml"), {"confirmed_usd": 0}, [])[-2:] == ["--confirmed-usd", "0.0"]
+    assert "--confirmed-usd" not in runner.build_argv("eval", Path("c.yaml"), {"confirmed_usd": None}, [])
+    assert cli.build_parser().parse_args(argv).confirmed_usd == 9.1432
+    assert "confirmed_usd" in runner.BUTTON_OPTIONS and runner.offered_options("eval") == ["corpora", "pilot"]
+
+
+def test_the_run_argv_drops_dry_run_and_accept_config_and_keeps_the_corpora_and_the_pilot():
+    dry = ["py", "-m", "chunkeval.cli", "eval", "--config", "c.yaml", "--corpus", "papers", "--corpus", "reports",
+           "--pilot", "5", "--dry-run", "--accept-config"]
+    assert runner.run_argv(dry) == ["py", "-m", "chunkeval.cli", "eval", "--config", "c.yaml", "--corpus", "papers",
+                                    "--corpus", "reports", "--pilot", "5"]
+    assert runner.run_argv(["a", "--accept-config", "--dry-run", "b"]) == ["a", "b"]
+
+
+def test_an_accepted_dry_run_gives_a_run_argv_without_accept_config(ui_configs, stand_in):
+    cfg, argv = make_current(ui_configs, stand_in)
+    record = json.loads(runner.launch_path(cfg, "eval").read_text(encoding="utf-8"))
+    runner.launch_path(cfg, "eval").write_text(json.dumps({**record, "argv": [*argv, "--accept-config"]}), encoding="utf-8")
+    assert "--accept-config" not in runner.current_estimate(cfg).argv
+
+
+@pytest.mark.parametrize("cost, calls, price, label", [
+    (9.1432, 1000, {"input": 0.1, "output": 0.5}, "Pay about $9.14 and run"),
+    (0.01, 5, {"input": 0.1, "output": 0.5}, "Pay about $0.01 and run"),
+    (0.0049, 5, {"input": 0.1, "output": 0.5}, "Pay less than $0.01 and run"),         # never "$0.00"
+    (0.0, 5, {"input": 0.1, "output": 0.5}, "Pay less than $0.01 and run"),
+    (0.0, 0, {"input": 0.1, "output": 0.5}, "Run: every judge call is cached"),
+    (0.0, 0, None, "Run: every judge call is cached"),
+    (0.0, 300, None, "Run: local judge, nothing to pay"),
+])
+def test_the_run_button_carries_the_amount(cost, calls, price, label):
+    assert runner.run_label({"cost_usd": cost, "calls": calls, "price_per_mtok": price}) == label
+    assert "$0.00" not in label
+
+
+def run_paid(cfg, check, registry, **kwargs):
+    return runner.launch(cfg, "eval", kwargs.pop("argv", check.argv), check.options, registry,
+                         estimate_written=kwargs.pop("written", check.estimate["written"]), **kwargs)
+
+
+def untouched(cfg, registry, record_before):
+    """A refused launch wrote no console file and no launch record and started no process."""
+    assert not runner.console_path(cfg, "eval").exists()
+    assert runner.launch_path(cfg, "eval").read_text(encoding="utf-8") == record_before
+    assert registry.alive() == []
+
+
+def test_launch_starts_a_real_eval_with_the_estimated_argv_and_the_stamp_it_was_shown(ui_configs, registry, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    launched = run_paid(cfg, check, registry)
+    assert launched.process.wait(timeout=30) == 0
+    assert launched.argv == check.argv and "--dry-run" not in launched.argv
+    assert "'--pilot', '5'" in runner.console_path(cfg, "eval").read_text(encoding="utf-8")
+    record = runner.read_launch(cfg, "eval")
+    assert record["argv"] == check.argv and record["options"] == {"corpora": ["papers"], "pilot": 5,
+                                                                      "confirmed_usd": 9.1432}   # without dry_run
+
+
+def test_launch_refuses_a_real_eval_without_a_current_estimate_and_writes_nothing(ui_configs, registry, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    before = runner.launch_path(cfg, "eval").read_text(encoding="utf-8")
+    runner.launch_path(cfg, "eval").unlink()                              # not current any more: no launch record
+    runner.launch_path(cfg, "eval").write_text(before.replace('"pid": 1234', '"pid": 1'), encoding="utf-8")
+    before = runner.launch_path(cfg, "eval").read_text(encoding="utf-8")
+    with pytest.raises(runner.EvalNotConfirmed, match="no current estimate: .*estimate the cost again"):
+        run_paid(cfg, check, registry)
+    untouched(cfg, registry, before)
+
+
+def test_launch_refuses_an_argv_other_than_the_estimated_one(ui_configs, registry, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    before = runner.launch_path(cfg, "eval").read_text(encoding="utf-8")
+    for argv in ([*check.argv, "--accept-config"],                         # an acceptance nobody clicked for this run
+                 [*check.argv, "--corpus", "reports"],                     # more than was estimated
+                 [a for a in check.argv if a not in ("--pilot", "5")],      # the whole sample instead of the pilot
+                 check.argv[:check.argv.index("--pilot") + 1] + ["6"] + check.argv[check.argv.index("--pilot") + 2:],
+                 check.argv[:-1] + ["0.5"],                                # another amount than the one shown
+                 check.argv[:-1],                                          # the amount's flag without its value
+                 check.argv[:-2],                                          # no amount at all
+                 [*check.argv, "--confirmed-usd", "9.1432"],               # the amount twice
+                 [*check.argv[:-2], "--confirmed-usd=9.1432"],            # the flag in another form
+                 [*stand_in, "eval", "--config", "other.yaml"]):
+        with pytest.raises(runner.EvalNotConfirmed, match="isn't the one that was estimated"):
+            run_paid(cfg, check, registry, argv=argv)
+    untouched(cfg, registry, before)
+
+
+@pytest.mark.parametrize("written", [None, "", "2026-12-19T10:00:21", "2026-12-18T10:00:20"])
+def test_launch_refuses_an_estimate_other_than_the_one_the_user_saw(ui_configs, registry, stand_in, written):
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    before = runner.launch_path(cfg, "eval").read_text(encoding="utf-8")
+    with pytest.raises(runner.EvalNotConfirmed, match="isn't the current one"):
+        run_paid(cfg, check, registry, written=written)
+    untouched(cfg, registry, before)
+
+
+def test_launch_refuses_when_a_stage_ran_after_the_page_was_drawn(ui_configs, registry, stand_in):
+    """The page drew the button for a current estimate; the check is made again at launch."""
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    before = runner.launch_path(cfg, "eval").read_text(encoding="utf-8")
+    write_record(cfg, "answer", started="2026-12-19T10:05:00", ended="2026-12-19T10:06:00")
+    with pytest.raises(runner.EvalNotConfirmed, match="a stage ran since the estimate"):
+        run_paid(cfg, check, registry)
+    untouched(cfg, registry, before)
+
+
+def test_the_refusal_is_a_stage_busy_so_the_page_shows_it_like_one():
+    assert issubclass(runner.EvalNotConfirmed, runner.StageBusy)
+
+
+def test_the_busy_rule_still_comes_first_for_a_real_eval(ui_configs, registry, stand_in):
+    cfg, _ = make_current(ui_configs, stand_in)
+    check = runner.current_estimate(cfg)
+    with stage_lock(cfg, "answer"):
+        with pytest.raises(runner.StageBusy, match="stage answer of run exp-a is running") as e:
+            run_paid(cfg, check, registry)
+    assert not isinstance(e.value, runner.EvalNotConfirmed)
+
+
+def test_a_dry_run_eval_and_other_stages_start_without_an_estimate(ui_configs, registry, stand_in):
+    ui_configs.write()
+    cfg, dry = start(ui_configs, registry, stand_in, "eval", corpora=["papers"], pilot=3, dry_run=True)
+    assert dry.process.wait(timeout=30) == 0 and "--dry-run" in dry.argv
+    _, other = start(ui_configs, registry, stand_in, "audit")
+    assert other.process.wait(timeout=30) == 0
+    assert runner.read_launch(cfg, "eval")["options"] == {"corpora": ["papers"], "pilot": 3, "dry_run": True}
+
+
+def test_services_start_passes_the_stamp_only_when_given(ui_configs):
+    ui_configs.write()
+    cfg = ui_configs.load()
+    seen = []
+    svc = runner.Services(Registry(), launcher=lambda *args, **kwargs: seen.append((args[1:4], kwargs)))
+    svc.start(cfg, "parse", ["x"], {})
+    svc.start(cfg, "eval", ["y"], {"pilot": 2}, "2026-12-19T10:00:20")
+    assert seen == [(("parse", ["x"], {}), {}), (("eval", ["y"], {"pilot": 2}),
+                                                  {"estimate_written": "2026-12-19T10:00:20"})]
 
 
 # --------------------------------------------------------------------------------------

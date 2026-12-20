@@ -46,6 +46,7 @@ import importlib
 import json
 import importlib.util
 import logging
+import math
 import os
 import sys
 import time
@@ -103,7 +104,7 @@ STAGES: dict[str, Stage] = {
     "answer": Stage("Stage 7: RAG answers from the retrieved chunks and the gold passage (fixed generator)",
                     ("chunkeval.evaluation.answering:run",), ("corpora",)),
     "eval": Stage("Stage 8: Ragas metrics (OpenAI judge, cost-capped) + judge-free text metrics per question and setup",
-                  ("chunkeval.evaluation.ragas_eval:run",), ("corpora", "pilot", "dry_run")),
+                  ("chunkeval.evaluation.ragas_eval:run",), ("corpora", "pilot", "dry_run", "confirmed_usd")),
     "report": Stage("Stage 9: tables with bootstrap CIs, paired diffs, breakdowns",
                     ("chunkeval.analysis:run",)),
     # Reads a run's answers and writes a file next to its Ragas table: it changes no result, so it leaves
@@ -115,6 +116,17 @@ STAGES: dict[str, Stage] = {
                            "Weaviate (not its PDFs, the configs, runs/ or the shared caches). Lists it; removes "
                            "with --yes", ("chunkeval.corpus.removal:run",), ("corpus", "yes"), saves_config=False),
 }
+
+
+def _usd(text: str) -> float:
+    """An amount in USD: finite and >= 0. NaN and inf are refused here, since `cost > nan` is False and would pass."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite amount >= 0, got {text}")
+    return value
 
 
 def _positive_int(text: str) -> int:
@@ -149,6 +161,10 @@ OPTIONS: dict[str, Callable[[argparse.ArgumentParser], Any]] = {
         "--dry-run", action="store_true",
         help="estimate the judge's cost of everything not cached yet, save the estimate to "
              "runs/<run_id>/ragas/estimate.json, then stop: no API call, no scores written"),
+    "confirmed_usd": lambda p: p.add_argument(
+        "--confirmed-usd", type=_usd, metavar="USD",
+        help="the amount the user confirmed: refuse before any judge call when the fresh estimate is above it by "
+             "more than $0.01 (the UI passes the amount it showed); default: no check besides ragas.max_cost_usd"),
     "corpus": lambda p: p.add_argument(
         "corpus", metavar="CORPUS", help="the corpus to remove; it must be out of every config's paths.corpora"),
     "yes": lambda p: p.add_argument(

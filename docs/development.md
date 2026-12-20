@@ -11,7 +11,7 @@ src/chunkeval/
 ├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config and `st.navigation`
 │   ├── run_page.py     the Run screen: draws only
-│   └── runner.py       launching and stopping stages, what is running, the launch records, new experiments; never imports streamlit
+│   └── runner.py       launching and stopping stages, what is running, the launch records, new experiments, when a paid `eval` may start; never imports streamlit or ragas
 ├── core/               shared by every stage, no pipeline logic
 │   ├── schema.py       pydantic models of configs/*.yaml (`Config`) and REPO_ROOT
 │   ├── config.py       load_config (with `extends`) / save_config (guarded), secrets from .env, collection_name

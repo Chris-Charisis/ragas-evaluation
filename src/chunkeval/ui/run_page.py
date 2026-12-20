@@ -9,8 +9,10 @@ kept per experiment in the session.
 
 Which buttons exist: none for a read-only run (`runner.READ_ONLY_RUNS`). Otherwise every start button is off while a
 stage runs or a process started here hasn't exited (`runner.activity`), and a Stop button is in the row of the stage
-that holds the lock when the lock is this experiment's. `eval` has no Run button here: "Estimate cost" runs
-`eval --dry-run`; the paid run is plan item 2.2.
+that holds the lock when the lock is this experiment's. `eval` has "Estimate cost" (`eval --dry-run`), and, only
+while `runner.current_estimate` holds, a run button that carries the dollar amount: clicking it is the confirmation
+(plan item 2.2). Its key holds the estimate's `written` stamp, which is passed on to `launch`, so a click on a button
+drawn for one estimate can never start a run for another; it isn't drawn while the start buttons are off.
 
 Reads:  everything `runner` reads
 Writes: through `runner` only
@@ -181,6 +183,10 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
     unrecorded = [item for item in svc.registry.alive() if item.stage == stage and item.run_id == cfg.run_id
                   and (record is None or record.get("pid") != item.pid)]
     starting = bool(unrecorded) and _age(unrecorded[0], now) <= START_WINDOW
+    # The paid run is offered only when nothing is running and the row's record is the stage's own: while a process
+    # started here has no record yet, the old dry run's record is not current.
+    check = (runner.current_estimate(cfg) if stage == "eval" and not read_only and act.reason is None and not unrecorded
+             else None)
 
     with st.container(border=True):
         head = st.container()
@@ -196,6 +202,8 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
             _progress(record, now)
         if estimate:
             _estimate(estimate)
+        if check is not None:
+            _confirmation(check)
         if unrecorded and not starting:
             st.text(NO_RECORD_NOTE)
         if record and record.get("status") == "refused" and not unrecorded:
@@ -222,7 +230,7 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
                 state.markdown(_color("not checked", "gray"))
             summary.text(str(info.get("summary", "")) if info else "")
             with action:
-                _buttons(svc, experiment, cfg, stage, options, act, mine, read_only)
+                _buttons(svc, experiment, cfg, stage, options, act, mine, read_only, check)
 
 
 def _age(item: runner.Launched, now: datetime) -> float:
@@ -269,6 +277,44 @@ def _estimate(estimate: dict[str, Any]) -> None:
         st.warning("The estimate is over the cost cap: a paid run would be refused.")
 
 
+def _pilot_text(pilot: Any) -> str:
+    return (f"the first {pilot} questions of each corpus's sample (pilot)" if isinstance(pilot, int) and pilot > 0
+            else "the whole sample")
+
+
+def _confirmation(check: runner.EstimateCheck) -> None:
+    """What the paid run would be, next to its button; or why there is no button. The amount on the button and these
+    lines are the confirmation: nothing else is asked."""
+    if not check.current:
+        st.text(f"No run button: {check.reason}.")
+        return
+    estimate = check.estimate
+    corpora = ", ".join(str(c) for c in estimate["corpora"]) or "no corpus"
+    if not check.nothing_to_evaluate:
+        st.text(f"The estimate covers {corpora}, {_pilot_text(estimate.get('pilot'))}; the run covers exactly that, "
+                "whatever the options say now.")
+    if check.nothing_to_evaluate:
+        st.text("No run button: the estimate covers no row (no chosen corpus has questions), so there is nothing to "
+                "evaluate.")
+    elif estimate["over_cap"] is True:
+        st.text("No run button: the estimate is over the cost cap, and the stage would refuse to run.")
+    elif estimate["calls"] == 0 and check.whole_table:
+        st.text("Every judge call of that sample is cached, so the table is complete and running eval pays nothing. "
+                "This is a full check, which `chunkeval status` doesn't make: it probes one row per setup.")
+    elif estimate["calls"] == 0:
+        st.text("Every judge call of what was estimated is cached, so running eval pays nothing. This covers only "
+                "that part of the table, not the whole of it.")
+    elif estimate["price_per_mtok"] is None:
+        st.text("The judge isn't on OpenAI, so its calls cost nothing.")
+    else:
+        st.text(f"The bill can differ from the estimate. The stage stops asking at the cap "
+                f"(ragas.max_cost_usd, ${float(estimate['max_cost_usd']):.2f}) and keeps what it paid for.")
+    if not check.nothing_to_evaluate and estimate["over_cap"] is not True:
+        st.text(f"The run passes the amount of its button (${float(estimate['cost_usd']):.4f}) to the stage, which "
+                "refuses before any judge call if its own fresh estimate is higher by more than one cent: a code "
+                "update or a lost judge cache can change the cost.")
+
+
 def _log(cfg: Config, stage: str, record: dict[str, Any] | None, launched: dict[str, Any] | None) -> None:
     with st.expander("Show log"):
         shown = runner.log_to_show(cfg, stage, record, launched)
@@ -298,13 +344,16 @@ def _options(cfg: Config, experiment: runner.Experiment, stage: str) -> dict[str
                                                  key=key, help=help_text)
             elif option == "limit":
                 options[option] = st.number_input("Limit", min_value=1, value=None, step=1, key=key, help=help_text)
+            elif option == "pilot":
+                options[option] = st.number_input("Pilot: questions per corpus (none: the whole sample)", min_value=1,
+                                                  value=None, step=1, key=key, help=help_text)
             elif option == "recreate":
                 options[option] = st.checkbox("Recreate", key=key, help=help_text)
     return options
 
 
 def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage: str, options: dict[str, Any],
-             act: runner.Activity, mine: bool, read_only: bool) -> None:
+             act: runner.Activity, mine: bool, read_only: bool, check: runner.EstimateCheck | None = None) -> None:
     if read_only:
         return
     key = f"{experiment.key}:{stage}"
@@ -320,21 +369,33 @@ def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
     off = act.reason is not None
     if stage == "eval":
         if st.button("Estimate cost", key=f"estimate:{key}", disabled=off,
-                     help="Run `eval --dry-run`: estimates the judge's cost, asks and pays nothing. The paid run is "
-                          "not on this screen yet"):
-            _start(svc, experiment, cfg, stage, {"corpora": options.get("corpora"), "dry_run": True})
+                     help="Run `eval --dry-run` with these options: estimates the judge's cost, asks and pays nothing. "
+                          "The run button appears after it, with the amount"):
+            _start(svc, experiment, cfg, stage, {"corpora": options.get("corpora"), "pilot": options.get("pilot"),
+                                                 "dry_run": True})
+        # Only for a current estimate, and not over the cap, which the stage would refuse. The key holds the
+        # estimate's stamp: a click on a button drawn for one estimate can't start a run for another.
+        if (check is not None and check.current and check.estimate["over_cap"] is not True
+                and not check.nothing_to_evaluate):
+            written = check.estimate["written"]
+            if st.button(runner.run_label(check.estimate), key=f"pay:{key}:{written}",
+                         help="Runs eval with exactly the corpora and pilot that were estimated. Clicking this is the "
+                              "confirmation"):
+                _start(svc, experiment, cfg, stage, check.options or {}, check.argv, estimate_written=written)
     elif st.button("Run", key=f"run:{key}", disabled=off):
         _start(svc, experiment, cfg, stage, options)
 
 
 def _start(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage: str, options: dict[str, Any],
-           argv: list[str] | None = None) -> None:
+           argv: list[str] | None = None, estimate_written: str | None = None) -> None:
     """Launch the stage, then redraw the live part at once, so the buttons show the busy state."""
     argv = argv or runner.build_argv(stage, experiment.path, options, svc.prefix)
     st.session_state["notice"] = None
     st.session_state["start_error"] = None
     try:
-        launched = svc.start(cfg, stage, argv, {k: v for k, v in options.items() if v})
+        # An empty option is left out, but the confirmed amount 0 is an amount.
+        kept = {k: v for k, v in options.items() if v or (k == "confirmed_usd" and v is not None)}
+        launched = svc.start(cfg, stage, argv, kept, estimate_written)
     except runner.StageBusy as e:               # another session, or a terminal, got there first
         st.session_state["start_error"] = (cfg.run_id, str(e))
     except Exception as e:
@@ -360,9 +421,18 @@ def _refusal(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
         return
     key = f"{experiment.key}:{stage}"
     if runner.own_record(record, launched) and launched is not None:
-        if st.button("Accept the change and run again", key=f"accept:{key}", disabled=act.reason is not None,
-                     help="The same command as the refused one, with --accept-config: it replaces the recorded config "
-                          "and, for parse, chunk, embed and filter-qa, the output in the data folder"):
+        if stage == "eval":                 # never a paid run: it estimates again, and the amount is confirmed after
+            if st.button("Accept the change and estimate again", key=f"accept:{key}", disabled=act.reason is not None,
+                         help="The same command as the refused one, as a dry run (nothing is paid), with "
+                              "--accept-config: it replaces the recorded config. The run button comes after the "
+                              "estimate"):
+                # The options recorded must match the argv, which has no amount: it is a dry run.
+                options = {k: v for k, v in (launched.get("options") or {}).items() if k != "confirmed_usd"}
+                _start(svc, experiment, cfg, stage, {**options, "dry_run": True},
+                       runner.accepted_argv(launched, stage))
+        elif st.button("Accept the change and run again", key=f"accept:{key}", disabled=act.reason is not None,
+                       help="The same command as the refused one, with --accept-config: it replaces the recorded "
+                            "config and, for parse, chunk, embed and filter-qa, the output in the data folder"):
             _start(svc, experiment, cfg, stage, launched.get("options") or {}, runner.accepted_argv(launched))
     else:
         st.caption("This refusal doesn't come from a start on this screen, so what was refused isn't known here. "

@@ -53,7 +53,10 @@ Cost. Before any call, the stage counts the input tokens of every call it doesn'
 prompts as they will be sent, o200k tokenizer), estimates their output tokens (the cache's mean per
 prompt once it has a few, else OUTPUT_GUESS), saves the estimate to estimate.json (a dry run or not: the
 UI reads it before asking for confirmation) and refuses to start above ragas.max_cost_usd; `--dry-run`
-stops after the estimate, with no call and no scores written. While running, it stops asking once the new
+stops after the estimate, with no call and no scores written. `--confirmed-usd` (the UI passes the amount it
+showed) makes the stage refuse, before any call, when this fresh estimate is above that amount by more than
+CONFIRM_MARGIN_USD: the cost can change after the user saw it (a Ragas upgrade, RAGAS_EVAL_VERSION or a prompt
+changes every call's cache key; a judge cache file is lost). While running, it stops asking once the new
 spend reaches the cap. Each cache line holds the tokens and USD of its call; cost.json has the totals.
 
 Abstentions (decided 2026-10-11; `Answer.abstained`, see answering.is_abstention). Ragas 0.2.15 scores an
@@ -124,9 +127,10 @@ from ragas.prompt import PydanticPrompt
 from ragas.run_config import RunConfig
 
 from chunkeval.core import progress
-from chunkeval.core.config import Secrets, estimate_path, shown_path  # estimate_path: where the UI reads it too
+# estimate_path and judge_price: here for the stage, in core/config.py so the UI applies the same rules without ragas
+from chunkeval.core.config import Secrets, estimate_path, judge_price, shown_path
 from chunkeval.core.llm import ollama_model_digest, unload_ollama_model
-from chunkeval.core.schema import Config, Price
+from chunkeval.core.schema import Config
 from chunkeval.core.store import append_jsonl, read_jsonl, run_dir, write_json, write_jsonl, write_table
 from chunkeval.corpus.embedding import Embedder, check_gpu_free, load_specs
 from chunkeval.evaluation import answering
@@ -161,6 +165,9 @@ PROMPTS: dict[str, PydanticPrompt] = {
 OUTPUT_GUESS = {"context_precision": 60, "context_recall": 110, "statements": 90, "nli": 170, "question": 45,
                 "claims": 75}
 MEASURED_MIN = 5
+# `--confirmed-usd`: the estimate may exceed the confirmed amount by this much (estimate.json rounds to 4 decimals,
+# and the cache can only have grown), not more.
+CONFIRM_MARGIN_USD = 0.01
 
 ROW_KEY = ["question_id", "corpus", "setup"]
 # The table's score columns: the Ragas metrics, factual correctness' parts, the text metrics.
@@ -253,14 +260,6 @@ def judge_client(cfg: Config, secrets: Secrets) -> Any:
         base_url, api_key = "https://api.openai.com/v1", secrets.openai_api_key.get_secret_value()
     return openai.AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=cfg.ragas.timeout,
                               max_retries=cfg.ragas.max_retries)
-
-
-def judge_price(cfg: Config) -> Price | None:
-    """The judge's USD per 1M tokens (ragas.prices), or None for a judge not on OpenAI, whose calls cost
-    nothing even when its model name has a price. The one rule for every call's cost, the estimate,
-    estimate.json and cost.json."""
-    judge = cfg.llm.judge
-    return cfg.ragas.prices.get(judge.model) if judge.provider == "openai" else None
 
 
 def judge_settings(cfg: Config, secrets: Secrets, ask: Callable[[str, str], str] | None = None) -> dict[str, Any]:
@@ -815,14 +814,17 @@ def score_rows(cfg: Config, secrets: Secrets, scored: list[tuple[QAPair, Answer,
 
 # --- the stage ------------------------------------------------------------------------------------
 
-def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = None, dry_run: bool = False) -> None:
+def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = None, dry_run: bool = False,
+        confirmed_usd: float | None = None) -> None:
     """CLI entry (`chunkeval eval`): score the Ragas sample of each corpus of `corpora` (or its first
     `pilot` questions) in every setup and the gold passage, and write the table, details, cost and summary.
 
     1. Inputs: each corpus's answer files must be up to date (`load_corpus_answers`).
     2. Estimate: the calls the cache doesn't hold, their tokens and USD; refused above
        ragas.max_cost_usd. The estimate is saved to `estimate_path` first, a dry run or not; `dry_run` stops
-       here, with nothing asked and no scores written.
+       here, with nothing asked and no scores written. `confirmed_usd`, when given, is the amount the user
+       confirmed: a RuntimeError, before any judge call, when the estimate is above it by more than
+       CONFIRM_MARGIN_USD (the stage fails with that text, and nothing is paid).
     3. The judge is asked what is missing. An API error, or the cap reached while running, stops the
        stage before any score is written; what was paid is cached, and the re-run asks only the rest.
     4. The table covers every corpus with questions, like the retrieval table: a corpus outside
@@ -885,6 +887,10 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], pilot: int | None = N
     if cost["cost_usd"] > cap:
         raise RuntimeError(f"the judge calls would cost ~${cost['cost_usd']:.2f}, above ragas.max_cost_usd "
                            f"(${cap:.2f}): use --pilot N or a smaller ragas.sample_per_corpus, or raise the cap")
+    if confirmed_usd is not None and cost["cost_usd"] > confirmed_usd + CONFIRM_MARGIN_USD:
+        raise RuntimeError(f"the judge calls would now cost ~${cost['cost_usd']:.2f}, above the ${confirmed_usd:.2f} "
+                           "that was confirmed (a Ragas or prompt change, or a lost judge cache, can change the "
+                           "cost): nothing was asked or paid; estimate again and confirm the new amount")
 
     # 3. Ask what is missing; then every row's records, the in-scope ones complete.
     new: list[Record] = []

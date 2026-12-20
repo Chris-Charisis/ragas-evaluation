@@ -69,7 +69,7 @@ def test_stage_targets_accept_the_cli_options(command, cfg):
     """
     stage = cli.STAGES[command]
     options = {"corpora": ["papers"], "limit": 1, "embedders": ["bge_m3"], "recreate": True, "pilot": 2,
-               "dry_run": True, "corpus": "reports", "yes": True}
+               "dry_run": True, "confirmed_usd": 1.0, "corpus": "reports", "yes": True}
     for target in stage.targets:
         function = cli.resolve(target)
         inspect.signature(function).bind(cfg, Secrets(), **{o: options[o] for o in stage.options})
@@ -80,7 +80,7 @@ def test_data_guards_accept_the_cli_options(command, cfg):
     """A stage's guard on the data folder is called like its `run`: (cfg, secrets, **the stage's options)."""
     stage = cli.STAGES[command]
     options = {"corpora": ["papers"], "limit": 1, "embedders": ["bge_m3"], "recreate": True, "pilot": 2,
-               "dry_run": True, "corpus": "reports", "yes": True}
+               "dry_run": True, "confirmed_usd": 1.0, "corpus": "reports", "yes": True}
     inspect.signature(cli.load_data_guard(stage)).bind(cfg, Secrets(), **{o: options[o] for o in stage.options})
 
 
@@ -117,6 +117,27 @@ def test_options_only_where_declared():
 def test_limit_must_be_positive_int(value):
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["parse", "--limit", value])
+
+
+@pytest.mark.parametrize("value, expected", [("0", 0.0), ("9.14", 9.14), ("0.004", 0.004), ("1e2", 100.0)])
+def test_confirmed_usd_is_an_amount(value, expected):
+    args = cli.build_parser().parse_args(["eval", "--confirmed-usd", value])
+    assert args.confirmed_usd == expected
+    assert cli.build_parser().parse_args(["eval"]).confirmed_usd is None
+
+
+@pytest.mark.parametrize("value", ["-1", "-0.01", "nan", "NaN", "inf", "-inf", "Infinity", "ten", ""])
+def test_confirmed_usd_refuses_what_is_no_finite_amount(value):
+    """NaN would pass every check (`cost > nan` is False), and inf every amount."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["eval", "--confirmed-usd", value])
+
+
+def test_confirmed_usd_is_an_option_of_eval_only():
+    assert "confirmed_usd" in cli.STAGES["eval"].options
+    assert [name for name, stage in cli.STAGES.items() if "confirmed_usd" in stage.options] == ["eval"]
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["report", "--confirmed-usd", "1"])
 
 
 def test_default_corpora_are_all_configured(cfg):

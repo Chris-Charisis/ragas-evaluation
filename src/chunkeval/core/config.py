@@ -38,7 +38,7 @@ from pydantic import BaseModel, SecretStr, field_validator
 from pydantic_core import to_jsonable_python
 import yaml
 
-from chunkeval.core.schema import REPO_ROOT, Config
+from chunkeval.core.schema import REPO_ROOT, Config, Price
 
 log = logging.getLogger(__name__)
 
@@ -338,6 +338,15 @@ def estimate_path(cfg: Config) -> Path:
     evaluation/ragas_eval.py). Here, and not there, so the UI can read it without importing ragas. Creates nothing,
     so it can be computed for a run that has no folder yet."""
     return cfg.paths.runs_dir / cfg.run_id / "ragas" / "estimate.json"
+
+
+def judge_price(cfg: Config) -> Price | None:
+    """The judge's USD per 1M tokens (ragas.prices), or None for a judge not on OpenAI, whose calls cost
+    nothing even when its model name has a price. The one rule for every call's cost, the estimate,
+    estimate.json and cost.json. Here, and not in evaluation/ragas_eval.py, so the UI applies the same rule
+    without importing ragas."""
+    judge = cfg.llm.judge
+    return cfg.ragas.prices.get(judge.model) if judge.provider == "openai" else None
 
 
 def check_config(cfg: Config) -> ConfigDiff | None:

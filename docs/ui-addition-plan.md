@@ -1,6 +1,6 @@
 # Plan: a local UI for the pipeline
 
-**Status:** agreed on 2026-12-10. Built so far: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)).
+**Status:** agreed on 2026-12-10. Built so far: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)), 2.2 (the paid evaluation, [ui.md](ui.md#evaluating-eval)).
 
 Running the pipeline today means knowing 11 commands, their order, the YAML config, and the folder each result lands in. The UI is a web page on this computer for setting up an experiment, running its stages and reading its results.
 

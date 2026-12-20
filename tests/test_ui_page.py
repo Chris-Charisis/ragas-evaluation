@@ -1,6 +1,7 @@
 """ui/run_page.py — the Run screen, with Streamlit's AppTest: the experiment selector, a row per stage, the busy rule
 on the buttons, Stop, a refused stage with its two choices, a new experiment, an estimate told from a finished
-evaluation, and the finished study as read-only.
+evaluation, the paid run of `eval` (its button carries the amount, and only a current estimate has one), and the
+finished study as read-only.
 
 Offline, under tmp_path (`ui_configs`: the configs folder, runs and data are temp dirs). `chunkeval status` and the
 launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a stage or signals a process.
@@ -41,10 +42,11 @@ class Fakes:
         self.fetched.append(path)
         return runner.StatusResult(self.report, self.error)
 
-    def launch(self, cfg, stage, argv, options, registry):
+    def launch(self, cfg, stage, argv, options, registry, estimate_written=None):
         if self.fail_start:
             raise self.fail_start
-        self.started.append({"stage": stage, "argv": argv, "options": options, "run_id": cfg.run_id})
+        self.started.append({"stage": stage, "argv": argv, "options": options, "run_id": cfg.run_id,
+                             **({"estimate_written": estimate_written} if estimate_written else {})})
         return runner.Launched(None, stage, cfg.run_id, 1, "t", argv, self.record_error)
 
 
@@ -442,7 +444,8 @@ def test_each_stage_offers_only_its_own_options(services):
     expected = {f"default.yaml:{stage}:{option}" for stage in runner.stages_shown()
                 for option in runner.offered_options(stage)}
     assert keys == expected
-    assert not any(k.endswith((":pilot", ":corpus", ":yes", ":dry_run")) for k in keys)
+    assert not any(k.endswith((":corpus", ":yes", ":dry_run")) for k in keys)
+    assert "default.yaml:eval:pilot" in keys
 
 
 def test_recreate_and_embedders_widgets_reach_the_argv(services, fakes, ui_configs):
@@ -455,9 +458,10 @@ def test_recreate_and_embedders_widgets_reach_the_argv(services, fakes, ui_confi
     assert fakes.started[1]["argv"][-2:] == ["--embedder", "bge_m3"]
 
 
-def test_eval_has_no_run_button_only_estimate_cost(services, fakes):
+def test_eval_has_only_estimate_cost_without_an_estimate(services, fakes):
     at = open_page(services)
     assert "run:default.yaml:eval" not in [b.key for b in at.button]
+    assert not [b for b in at.button if b.key.startswith("pay:")]
     at.multiselect(key="default.yaml:eval:corpora").select("reports")
     at.button(key="estimate:default.yaml:eval").click().run()
     assert fakes.started[0]["stage"] == "eval"
@@ -615,6 +619,286 @@ def test_an_estimate_written_before_the_record_started_does_not_relabel_it(servi
     at = open_page(services)
     texts = [t.value for t in at.text]
     assert any(t.startswith("last run: done") for t in texts) and not any("Estimate" in t for t in texts)
+
+
+# --------------------------------------------------------------------------------------
+# The paid run of `eval`: a button that carries the amount, for a current estimate only
+# --------------------------------------------------------------------------------------
+
+WRITTEN = "2026-12-19T10:00:20"
+
+
+def current_eval(ui_configs, whole=False, **estimate):
+    """A dry run of `eval` started from this screen, and current: its done record, estimate.json for the config's judge,
+    price and cap, and its launch record. By default it covers `papers` with a pilot of 5; `whole`: every corpus, the
+    whole sample. Returns (cfg, the paid run's argv)."""
+    cfg = ui_configs.load()
+    if whole:
+        estimate = {"pilot": None, "corpora": ["papers", "reports"], **estimate}
+    price = config.judge_price(cfg)
+    write_record(cfg, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:00:30")
+    path = config.estimate_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "written": WRITTEN, "run_id": cfg.run_id, "dry_run": True, "corpora": ["papers"], "pilot": 5, "rows": 10,
+        "judge": cfg.llm.judge.model, "price_per_mtok": price.model_dump() if price else None,
+        "max_cost_usd": cfg.ragas.max_cost_usd, "over_cap": False, "cached_calls": 0, "calls": 12345,
+        "cost_usd": 9.1432, **estimate}), encoding="utf-8")
+    paid = ["py", "-m", "chunkeval.cli", "eval", "--config", str(ui_configs.configs_dir / "default.yaml")]
+    if not whole:
+        paid += ["--corpus", "papers", "--pilot", "5"]
+    write_launch(cfg, "eval", pid=os.getpid(), argv=[*paid, "--dry-run"],
+                 options={"dry_run": True} if whole else {"corpora": ["papers"], "pilot": 5, "dry_run": True})
+    cost = estimate.get("cost_usd", 9.1432)
+    return cfg, [*paid, "--confirmed-usd", repr(float(cost))]       # the amount the button shows, which the stage holds to
+
+
+def pay_buttons(at):
+    return [b for b in at.button if b.key.startswith("pay:")]
+
+
+def test_after_a_current_estimate_the_run_button_carries_the_amount_and_starts_what_was_estimated(services, fakes,
+                                                                                                ui_configs):
+    cfg, paid = current_eval(ui_configs)
+    at = open_page(services)
+    (button,) = pay_buttons(at)
+    assert button.key == f"pay:default.yaml:eval:{WRITTEN}" and button.label == "Pay about $9.14 and run"
+    assert not button.disabled
+    texts = [t.value for t in at.text]
+    assert "Estimate, nothing was judged: about $9.14 for 12,345 judge calls (cap $100.00), made 2026-12-19 10:00" in texts
+    assert any(t.startswith("The estimate covers papers, the first 5 questions of each corpus's sample (pilot)")
+               for t in texts)
+    bill = next(t for t in texts if t.startswith("The bill can differ from the estimate"))
+    assert "ragas.max_cost_usd, $100.00" in bill and "keeps what it paid for" in bill
+    assert fakes.started == []                                               # nothing starts without the click
+    button.click().run()
+    assert fakes.started == [{"stage": "eval", "run_id": "exp-a", "argv": paid, "estimate_written": WRITTEN,
+                              "options": {"corpora": ["papers"], "pilot": 5, "confirmed_usd": 9.1432}}]
+    assert paid[-2:] == ["--confirmed-usd", "9.1432"]
+    assert "--dry-run" not in fakes.started[0]["argv"] and "--accept-config" not in fakes.started[0]["argv"]
+
+
+def test_the_run_covers_the_estimate_not_the_options_set_after_it(services, fakes, ui_configs):
+    cfg, paid = current_eval(ui_configs)
+    at = open_page(services)
+    at.multiselect(key="default.yaml:eval:corpora").select("reports")
+    at.number_input(key="default.yaml:eval:pilot").set_value(50)
+    at.run()
+    pay_buttons(at)[0].click().run()
+    assert fakes.started[0]["argv"] == paid
+
+
+def test_a_whole_sample_estimate_says_so(services, ui_configs):
+    current_eval(ui_configs, pilot=None, corpora=["papers", "reports"])
+    at = open_page(services)
+    assert "The estimate covers papers, reports, the whole sample; the run covers exactly that, whatever the options " \
+           "say now." in [t.value for t in at.text]
+
+
+@pytest.mark.parametrize("cost, label", [(0.004, "Pay less than $0.01 and run"), (0.0, "Pay less than $0.01 and run"),
+                                         (19.5, "Pay about $19.50 and run")])
+def test_the_amount_on_the_button(services, ui_configs, cost, label):
+    current_eval(ui_configs, cost_usd=cost)
+    assert pay_buttons(open_page(services))[0].label == label
+
+
+def test_zero_calls_for_the_whole_table_say_it_is_complete_and_nothing_is_paid(services, fakes, ui_configs):
+    cfg, paid = current_eval(ui_configs, whole=True, calls=0, cost_usd=0.0)
+    at = open_page(services)
+    (button,) = pay_buttons(at)
+    assert button.label == "Run: every judge call is cached"
+    text = next(t.value for t in at.text if t.value.startswith("Every judge call of that sample is cached"))
+    assert "table is complete" in text and "pays nothing" in text and "one row per setup" in text
+    assert not any(t.value.startswith("The bill can differ") for t in at.text)
+    button.click().run()
+    assert fakes.started[0]["argv"] == paid and fakes.started[0]["estimate_written"] == WRITTEN
+    assert paid[-2:] == ["--confirmed-usd", "0.0"] and fakes.started[0]["options"]["confirmed_usd"] == 0.0   # 0 is kept
+
+
+@pytest.mark.parametrize("what", ["a pilot", "a corpus subset"])
+def test_zero_calls_of_part_of_the_table_do_not_claim_it_is_complete(services, fakes, ui_configs, what):
+    """A pilot covers its questions only; `--corpus` its corpora, the others come from the cache and are left out of
+    the table when a call is missing: `chunkeval status` shows `eval` as partial afterwards."""
+    cfg, paid = current_eval(ui_configs, calls=0, cost_usd=0.0)                     # papers, pilot 5
+    if what == "a corpus subset":
+        current_eval(ui_configs, calls=0, cost_usd=0.0, pilot=None)                 # the estimate has no pilot ...
+        write_launch(cfg, "eval", pid=os.getpid(), argv=[*paid[:-2], "--dry-run"],     # ... nor has the dry run's argv
+                     options={"corpora": ["papers"], "dry_run": True})
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert not any("table is complete" in t or "full check" in t for t in texts)
+    note = next(t for t in texts if t.startswith("Every judge call of what was estimated is cached"))
+    assert "pays nothing" in note and "only that part of the table" in note
+    (button,) = pay_buttons(at)
+    assert button.label == "Run: every judge call is cached"                        # still true of what was estimated
+
+
+def test_zero_rows_have_nothing_to_evaluate_and_no_run_button(services, ui_configs):
+    current_eval(ui_configs, whole=True, calls=0, cost_usd=0.0, rows=0, corpora=[])
+    at = open_page(services)
+    texts = [t.value for t in at.text]
+    assert pay_buttons(at) == []
+    assert any(t.startswith("No run button: the estimate covers no row") and "nothing to evaluate" in t for t in texts)
+    assert not any("table is complete" in t or "covers no corpus" in t for t in texts)
+    assert not at.button(key="estimate:default.yaml:eval").disabled
+
+
+def test_a_record_with_a_time_zone_does_not_break_the_page(services, ui_configs):
+    cfg, _ = current_eval(ui_configs)
+    folder = ui_configs.runs_dir / "other-run" / "stages"
+    folder.mkdir(parents=True)
+    (folder / "chunk.json").write_text(json.dumps({"started": "2026-12-19T11:00:00+00:00"}), encoding="utf-8")
+    at = open_page(services)
+    assert not at.exception
+    assert pay_buttons(at) == []
+    assert any("the record of other-run/chunk can't be read" in t.value for t in at.text)
+
+
+def test_the_reason_fits_the_case_and_nudges_toward_an_estimate_only_where_one_exists(services, ui_configs):
+    at = open_page(services)                                                          # a new experiment
+    note = next(t.value for t in at.text if t.value.startswith("No run button:"))
+    assert "there is no estimate yet" in note and "estimate the cost again" not in note
+    cfg = ui_configs.load()
+    write_record(cfg, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:30:00")      # a real run, done
+    write_estimate(cfg, "2026-12-19T10:00:20", dry_run=False)
+    note = next(t.value for t in open_page(services).text if t.value.startswith("No run button:"))
+    assert "was a real run" in note and "estimating is only needed to run eval again" in note
+    assert "estimate the cost again" not in note
+
+
+def test_a_judge_without_a_price_runs_for_nothing(services, fakes, ui_configs):
+    raw_file = ui_configs.configs_dir / "default.yaml"
+    raw = yaml.safe_load(raw_file.read_text(encoding="utf-8"))
+    raw["llm"]["judge"]["provider"] = "ollama"
+    raw_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    current_eval(ui_configs, price_per_mtok=None, cost_usd=0.0)
+    at = open_page(services)
+    assert pay_buttons(at)[0].label == "Run: local judge, nothing to pay"
+    assert any(t.value == "The judge isn't on OpenAI, so its calls cost nothing." for t in at.text)
+
+
+def test_no_run_button_over_the_cap(services, ui_configs):
+    current_eval(ui_configs, over_cap=True, cost_usd=250.0)
+    at = open_page(services)
+    assert pay_buttons(at) == []
+    assert any("over the cost cap" in w.value for w in at.warning)            # the existing warning stays
+    assert any(t.value.startswith("No run button: the estimate is over the cost cap") for t in at.text)
+    assert not at.button(key="estimate:default.yaml:eval").disabled           # "Estimate cost" is still there
+
+
+def test_no_run_button_for_a_stale_estimate_and_the_reason_is_shown(services, ui_configs):
+    cfg, _ = current_eval(ui_configs)
+    write_record(cfg, "answer", started="2026-12-19T10:05:00", ended="2026-12-19T10:06:00")     # a stage ran since
+    at = open_page(services)
+    assert pay_buttons(at) == []
+    note = next(t.value for t in at.text if t.value.startswith("No run button:"))
+    assert "a stage ran since the estimate (exp-a/answer" in note and "estimate the cost again" in note
+
+
+def test_no_run_button_for_an_estimate_made_in_a_terminal(services, ui_configs):
+    cfg, _ = current_eval(ui_configs)
+    runner.launch_path(cfg, "eval").unlink()
+    at = open_page(services)
+    assert pay_buttons(at) == []
+    assert any("wasn't started from this screen" in t.value for t in at.text)
+
+
+def test_no_run_button_while_a_stage_runs(services, ui_configs):
+    cfg, _ = current_eval(ui_configs)
+    other = ui_configs.write("other", run_id="exp-b")
+    with locked(config.load_config(other), "answer"):
+        at = open_page(services)
+    assert pay_buttons(at) == []
+    assert at.button(key="estimate:default.yaml:eval").disabled              # drawn, disabled while busy
+
+
+def test_no_run_button_while_a_process_started_here_has_no_record_of_its_own_yet(services, ui_configs):
+    """The dry run's record isn't current once a new eval was started and has written none."""
+    cfg, _ = current_eval(ui_configs)
+    live(services.registry, "eval", cfg.run_id, 5555)                       # not the record's pid
+    at = open_page(services)
+    assert pay_buttons(at) == []
+    assert at.button(key="estimate:default.yaml:eval").disabled
+
+
+def test_no_run_button_for_the_finished_study(services, ui_configs):
+    ui_configs.write("study", run_id=runner.READ_ONLY_RUNS[0])
+    study = ui_configs.load("study")
+    write_record(study, "eval", started="2026-12-19T10:00:00", ended="2026-12-19T10:00:30")
+    write_estimate(study, WRITTEN)
+    write_launch(study, "eval", pid=os.getpid(), argv=["py", "eval", "--dry-run"])
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    at.query_params["config"] = "study.yaml"
+    at.run()
+    assert [b.key for b in at.button] == ["again:study.yaml"] and not at.number_input
+
+
+def test_a_launch_refusal_of_a_paid_eval_is_shown_like_a_busy_one(services, fakes, ui_configs):
+    current_eval(ui_configs)
+    fakes.fail_start = runner.EvalNotConfirmed("can't start eval: no current estimate: a stage ran since")
+    at = open_page(services)
+    pay_buttons(at)[0].click().run()
+    assert any(e.value == "can't start eval: no current estimate: a stage ran since" for e in at.error)
+
+
+def test_the_pilot_widget_reaches_the_dry_runs_argv(services, fakes, ui_configs):
+    at = open_page(services)
+    pilot = at.number_input(key="default.yaml:eval:pilot")
+    assert pilot.label == "Pilot: questions per corpus (none: the whole sample)" and pilot.value is None
+    assert "a later full run reuses what the pilot paid for" in pilot.help
+    pilot.set_value(7)
+    at.multiselect(key="default.yaml:eval:corpora").select("reports")
+    at.button(key="estimate:default.yaml:eval").click().run()
+    config_file = ui_configs.configs_dir / "default.yaml"
+    assert fakes.started == [{"stage": "eval", "run_id": "exp-a", "options": {"corpora": ["reports"], "pilot": 7, "dry_run": True},
+                              "argv": ["py", "-m", "chunkeval.cli", "eval", "--config", str(config_file),
+                                       "--corpus", "reports", "--pilot", "7", "--dry-run"]}]
+
+
+def test_a_paid_eval_that_was_refused_offers_an_estimate_not_a_paid_run(services, fakes, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg, "eval")
+    paid = write_launch(cfg, "eval", pid=4242, argv=["py", "-m", "chunkeval.cli", "eval", "--config", "c.yaml",
+                                                      "--corpus", "papers", "--pilot", "5"],
+                        options={"corpora": ["papers"], "pilot": 5})
+    at = open_page(services)
+    accept = at.button(key="accept:default.yaml:eval")
+    assert accept.label == "Accept the change and estimate again"
+    assert not [b for b in at.button if b.label == "Accept the change and run again"]
+    accept.click().run()
+    assert fakes.started == [{"stage": "eval", "run_id": "exp-a", "argv": [*paid, "--dry-run", "--accept-config"],
+                              "options": {"corpora": ["papers"], "pilot": 5, "dry_run": True}}]
+    assert "estimate_written" not in fakes.started[0]                        # no paid run was asked for
+
+
+def test_accept_after_a_refused_paid_eval_records_no_amount(services, fakes, ui_configs):
+    """The refused paid run had `--confirmed-usd`; the dry run that accepts has no amount in its argv, so its launch
+    record's options must not claim one either."""
+    cfg = ui_configs.load()
+    refuse(cfg, "eval")
+    write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", "c.yaml", "--corpus", "papers",
+                                              "--confirmed-usd", "9.1432"],
+                 options={"corpora": ["papers"], "confirmed_usd": 9.1432})
+    open_page(services).button(key="accept:default.yaml:eval").click().run()
+    (started,) = fakes.started
+    assert started["argv"] == ["py", "eval", "--config", "c.yaml", "--corpus", "papers", "--dry-run", "--accept-config"]
+    assert started["options"] == {"corpora": ["papers"], "dry_run": True}             # no confirmed_usd
+
+
+def test_a_refused_dry_run_is_not_asked_for_twice(services, fakes, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg, "eval")
+    argv = write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", "c.yaml", "--dry-run"],
+                        options={"dry_run": True})
+    open_page(services).button(key="accept:default.yaml:eval").click().run()
+    assert fakes.started[0]["argv"] == [*argv, "--accept-config"]
+
+
+def test_other_stages_keep_accept_and_run_again(services, ui_configs):
+    cfg = ui_configs.load()
+    refuse(cfg)
+    write_launch(cfg, "parse", pid=4242)
+    assert open_page(services).button(key="accept:default.yaml:parse").label == "Accept the change and run again"
 
 
 # --------------------------------------------------------------------------------------

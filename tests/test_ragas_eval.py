@@ -469,6 +469,78 @@ def test_dry_run_with_everything_cached_estimates_nothing(evaluated):
     assert len(client.prompts) == asked
 
 
+@pytest.fixture
+def dear(evaluated, monkeypatch):
+    """`evaluated`, with every call's input at 10,000 tokens, so the fresh estimate is a few cents: more than the
+    margin of `confirmed_usd`. Returns (cfg, judge client, the fresh estimate in USD)."""
+    cfg, client = evaluated
+    monkeypatch.setattr(ragas_eval, "count_tokens", lambda text: 10_000)
+    evaluate(cfg, dry_run=True)
+    fresh = saved_estimate(cfg)["cost_usd"]
+    assert fresh > 2 * ragas_eval.CONFIRM_MARGIN_USD
+    return cfg, client, fresh
+
+
+def test_a_run_above_the_confirmed_amount_is_refused_before_any_judge_call(dear):
+    cfg, client, fresh = dear
+    margin = ragas_eval.CONFIRM_MARGIN_USD
+    assert margin == 0.01
+    for confirmed in (0.0, fresh - margin - 0.001):                         # more than a cent below the estimate
+        with pytest.raises(RuntimeError, match=r"would now cost ~\$.* above the \$.* that was confirmed.*estimate again"):
+            evaluate(cfg, confirmed_usd=confirmed)
+        assert client.prompts == [] and not ragas_cache_path(cfg).exists()          # nothing asked, no cache line
+        assert not (run_dir(cfg, "ragas") / "per_question.parquet").exists()
+        saved = saved_estimate(cfg)                                                  # the estimate is written first
+        assert saved["dry_run"] is False and saved["cost_usd"] == fresh
+        assert sorted(p.name for p in run_dir(cfg, "ragas").iterdir()) == ["estimate.json"]
+
+
+def test_the_refusal_names_both_amounts(dear):
+    cfg, client, fresh = dear
+    with pytest.raises(RuntimeError) as e:
+        evaluate(cfg, confirmed_usd=0.5 * fresh)
+    assert f"~${fresh:.2f}" in str(e.value) and f"${0.5 * fresh:.2f}" in str(e.value)
+    assert "nothing was asked or paid" in str(e.value)
+
+
+def test_a_run_within_a_cent_of_the_confirmed_amount_goes_on(dear):
+    cfg, client, fresh = dear
+    table = evaluate(cfg, confirmed_usd=fresh - ragas_eval.CONFIRM_MARGIN_USD + 0.001)    # a cent below, within the margin
+    assert table is not None and client.prompts                                         # it asked the judge
+
+
+def test_a_run_at_or_above_the_confirmed_amount_goes_on_and_zero_confirms_a_cached_table(dear):
+    cfg, client, fresh = dear
+    assert evaluate(cfg, confirmed_usd=fresh + 5) is not None and client.prompts
+    asked = len(client.prompts)
+    evaluate(cfg, confirmed_usd=0.0)                       # everything is cached now: the fresh estimate is 0
+    assert len(client.prompts) == asked and saved_estimate(cfg)["calls"] == 0
+
+
+def test_without_a_confirmed_amount_nothing_is_checked(dear):
+    cfg, client, fresh = dear
+    assert evaluate(cfg, confirmed_usd=None) is not None and client.prompts           # as before: only the cap counts
+
+
+def test_a_dry_run_with_a_confirmed_amount_only_estimates(dear):
+    cfg, client, fresh = dear
+    assert evaluate(cfg, dry_run=True, confirmed_usd=0.0) is None and client.prompts == []
+    assert saved_estimate(cfg)["dry_run"] is True and not ragas_cache_path(cfg).exists()
+
+
+def test_the_cap_still_refuses_first(dear):
+    cfg, client, fresh = dear
+    cfg.ragas.max_cost_usd = 1e-6
+    with pytest.raises(RuntimeError, match="above ragas.max_cost_usd"):
+        evaluate(cfg, confirmed_usd=1000.0)
+    assert client.prompts == []
+
+
+def test_the_judge_price_is_one_rule_for_the_stage_and_the_ui():
+    from chunkeval.core import config as core_config
+    assert ragas_eval.judge_price is core_config.judge_price
+
+
 def test_a_run_refused_above_the_cap_leaves_its_estimate(evaluated):
     cfg, client = evaluated
     cfg.ragas.max_cost_usd = 1e-6
