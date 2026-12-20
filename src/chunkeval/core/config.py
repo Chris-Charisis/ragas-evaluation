@@ -102,6 +102,38 @@ def load_secrets(env_file: str | Path = ".env") -> Secrets:
     )
 
 
+def read_secrets(env_file: str | Path = ".env") -> Secrets:
+    """The `Secrets` that `load_secrets` would give, without touching `os.environ`.
+
+    For a process that must not change its environment: the UI. `load_secrets` copies the .env entries into
+    `os.environ`, so every stage the UI started afterwards would inherit them, and since a variable that is already
+    set wins over .env, a key edited in .env later would be ignored by those stages. Same file resolution (a relative
+    `env_file` is resolved against the repo root) and same precedence as `load_secrets`: a variable present in the
+    environment, even an empty one, wins over .env, and an empty value counts as missing (`Secrets.empty_is_missing`).
+    A missing .env is not an error. A file that can't be read raises, as `load_secrets` would.
+    """
+    env_file = Path(env_file)
+    if not env_file.is_absolute():
+        env_file = REPO_ROOT / env_file
+    # Imported here, not at the top: `DotEnv` is not part of python-dotenv's public API, and every command imports
+    # this module. A python-dotenv that moves it must break the UI's key check (which shows the error), not every stage.
+    from dotenv.main import DotEnv
+
+    # override=False, as `load_dotenv` has it, decides what a `${VAR}` in the file refers to: the environment's value
+    # first (`dotenv_values` would resolve with the file's first, and could give another key than the stages use).
+    from_file = DotEnv(env_file, encoding="utf-8", override=False).dict()
+
+    def value(name: str) -> str | None:
+        return os.environ[name] if name in os.environ else from_file.get(name)
+
+    return Secrets(
+        openai_api_key=value("OPENAI_API_KEY"),
+        hf_token=value("HF_TOKEN"),
+        weaviate_api_key=value("WEAVIATE_API_KEY"),
+        ollama_base_url=value("OLLAMA_BASE_URL"),
+    )
+
+
 # Which secrets each CLI stage needs. Stages not listed here need none.
 #
 # Fixed requirements, independent of the config:
@@ -124,6 +156,20 @@ STAGE_LLM_ROLES = {
 PROVIDER_SECRET = {"ollama": "ollama_base_url", "openai": "openai_api_key"}
 
 
+def needed_secrets(stage: str, cfg: Config) -> set[str]:
+    """The `Secrets` fields (lower case, as the variable names) that `stage` needs under `cfg`: its fixed
+    requirements plus the secret of the provider of each LLM role it calls. Empty for a stage that needs none."""
+    # Fixed requirements of the stage (empty set for stages not in the table).
+    needed = set(STAGE_SECRETS.get(stage, []))
+
+    # Plus one secret per LLM role the stage calls: role -> its provider in the config ->
+    # the secret that provider needs. A set, so two roles on the same provider count once.
+    # getattr(cfg.llm, "judge") is the same as cfg.llm.judge, with the role name as a string.
+    needed |= {PROVIDER_SECRET[getattr(cfg.llm, role).provider]
+               for role in STAGE_LLM_ROLES.get(stage, [])}
+    return needed
+
+
 def require_secrets(stage: str, cfg: Config, secrets: Secrets) -> None:
     """Fail fast if a secret this stage needs is missing.
 
@@ -133,14 +179,7 @@ def require_secrets(stage: str, cfg: Config, secrets: Secrets) -> None:
     Raises `SystemExit` (message on stderr, exit code 1, no traceback) listing the missing
     variables, e.g. "Stage 'eval' needs OPENAI_API_KEY in .env".
     """
-    # Fixed requirements of the stage (empty set for stages not in the table).
-    needed = set(STAGE_SECRETS.get(stage, []))
-
-    # Plus one secret per LLM role the stage calls: role -> its provider in the config ->
-    # the secret that provider needs. A set, so two roles on the same provider count once.
-    # getattr(cfg.llm, "judge") is the same as cfg.llm.judge, with the role name as a string.
-    needed |= {PROVIDER_SECRET[getattr(cfg.llm, role).provider]
-               for role in STAGE_LLM_ROLES.get(stage, [])}
+    needed = needed_secrets(stage, cfg)
 
     # Keep the ones that are None. sorted() keeps the error message order stable;
     # .upper() turns the field name back into the environment variable name.

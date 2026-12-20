@@ -20,7 +20,8 @@ from streamlit.testing.v1 import AppTest
 from chunkeval import cli
 from chunkeval.core import config, progress
 from chunkeval.core.lock import stage_lock
-from chunkeval.ui import run_page, runner
+from chunkeval.ui import run_page, runner, system_panel
+from test_ui_system import make_world, net, procs, world  # noqa: F401  (fixtures: the system check's outside world)
 
 
 def page_script(services):
@@ -1073,8 +1074,9 @@ def test_the_finished_study_never_gets_a_ui_folder(services, ui_configs):
 # The entry point
 # --------------------------------------------------------------------------------------
 
-def test_the_app_registers_the_run_page(services, monkeypatch):
+def test_the_app_registers_the_run_page(services, world, monkeypatch):
     monkeypatch.setattr(run_page, "default_services", lambda: services)
+    monkeypatch.setattr(system_panel, "default_world", lambda: world)       # the sidebar's system check: no real service
     at = AppTest.from_file(str(Path(run_page.__file__).with_name("app.py")), default_timeout=30).run()
     assert not at.exception, at.exception
     assert [t.value for t in at.title] == ["Run"]
