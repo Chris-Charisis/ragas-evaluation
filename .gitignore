@@ -15,3 +15,5 @@ runs/
 .claude/worktrees/
 # Added by ggshield
 .cache_ggshield
+# The link Streamlit makes when its skills are installed from the page: the adapted copy is in .claude/skills/
+.agents/

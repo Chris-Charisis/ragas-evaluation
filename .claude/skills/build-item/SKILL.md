@@ -31,6 +31,7 @@ Start one `coder`, in this working folder. Its brief must stand alone, because i
 - **Files** to change, and existing functions to reuse, with paths.
 - **Decisions** already made.
 - **Tests** that must exist, including the refusals and failures.
+- **Streamlit,** when the item touches `src/chunkeval/ui/`: read `.claude/skills/developing-with-streamlit/SKILL.md` yourself, then tell the coder to read it too, and name the guides in its `references/` that fit the item. Agents can't load a skill, but they can read its files. This project's rules at its top win over the guides.
 - **Out of scope:** what it might be tempted to do and shouldn't.
 
 When it reports, don't rely on the report. Run the offline tests yourself, look at `git diff --stat` and only the parts of the diff where the brief's decisions land (the reviewer reads all of it), and check that the finished study is untouched:
@@ -49,7 +50,7 @@ If it doesn't end with `unchanged`, stop and tell the user. Restore nothing with
 
 ## 3. Start the reviewer
 
-Start a new `reviewer` with the plan item, the decisions from step 2 and the list of changed files. Leave out the coder's explanations and your own opinion, so its view is independent.
+Start a new `reviewer` with the plan item, the decisions from step 2 and the list of changed files. For a screen, also name `.claude/skills/developing-with-streamlit/SKILL.md`, whose project rules are part of what to check. Leave out the coder's explanations and your own opinion, so its view is independent.
 
 ## 4. Settle the findings
 
@@ -60,7 +61,7 @@ Start a new `reviewer` with the plan item, the decisions from step 2 and the lis
 
 ## 5. Look at it
 
-If the item has a screen, run it and look at it in the browser. Tests don't show that a page looks wrong.
+If the item has a screen, run it on a made-up config with temp folders and look at it in the browser: light and dark, 1280 and 900 px wide. Tests don't show that a page looks wrong. For what the page says rather than how it looks, the agent API in the Streamlit skill's `references/testing.md` is quicker.
 
 ## 6. Report and stop
 
