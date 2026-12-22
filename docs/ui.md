@@ -1,15 +1,52 @@
 # The UI
 
-A web page on this computer to run the pipeline's stages, stop them and read the results. One person, one computer: no login and no queue. Built so far: the Run screen, with the paid evaluation, the Results screen, and the system check in the sidebar; the plan's other screens (Setup, Questions) aren't built yet ([ui-addition-plan.md](ui-addition-plan.md)).
+A web page on this computer to run the pipeline's stages, stop them and read the results. One person, one computer: no login and no queue. Built so far: the Setup screen, the Run screen, with the paid evaluation, the Results screen, and the system check in the sidebar; the plan's Questions screen isn't built yet ([ui-addition-plan.md](ui-addition-plan.md)).
 
 ```bash
 uv run --group ui chunkeval ui [--config configs/default.yaml] [--port 8501]
 ```
 It starts Streamlit on `127.0.0.1` only, with its telemetry and the email prompt off, its file watcher off (restart the UI after changing its code: a re-import would empty the registry of started processes) and in `minimal` toolbar mode (no Deploy button and no developer menu: this tool stays on this computer, and the menu's "Clear cache" has no business here), and opens the page in the browser. `--config` is the experiment shown first. Without Streamlit installed it says so in one line and exits with code 1; `uv sync` installs it, since the `dev` group includes the `ui` group. `chunkeval ui` is no stage: it takes no lock, writes no log, run folder or progress file, and needs no secrets.
 
+## The Setup screen
+
+A form for a new experiment, in place of writing its YAML by hand. It starts from the settings of the experiment chosen in the selector (the finished study's config is a normal starting point) and saves what was changed as a new `configs/<name>.yaml`. **It only ever creates a file:** no config is edited or overwritten. It starts nothing, takes no lock, makes no network request and writes nothing else. There is no form without `configs/default.yaml`, or when it can't be loaded, since every saved file extends it; a selected config that can't be loaded shows its error and nothing else.
+
+**The fields,** each starting with the source's value:
+
+| Group | Fields |
+|---|---|
+| Documents | which of the source's collections to include (at least one), each with its folder and number of PDFs; one new collection per save: its name, its folder (relative to the repo, absolute or with `~`; it must hold at least one PDF, and none with the file name of a PDF in another included collection, which `parse` would refuse) and which part of each document to keep: everything, or one of `default.yaml`'s `parsing.body` rules. The documents must be in English |
+| Chunking | methods, overlap, target and maximum tokens, overlap ratio, minimum section tokens, the setup everything is compared with (`analysis.baseline`) |
+| Models | the primary embedder and the ones to compare with (`retrieval.embedders` follows); for the question generator, the critic and the answer generator: model (a name can be typed), temperature, maximum tokens (empty: no limit), reasoning effort ("not sent" leaves it out); for the judge: where it runs, model, temperature, reasoning effort |
+| Questions | documents per collection, questions per document, passage sizes, share of two-paragraph questions, question types, the critic's minimum score, duplicate threshold |
+| Retrieval | dense or hybrid, alpha (hybrid only), top k, k max, the k values reported, token budget |
+| Judge budget | judged questions per collection, cost cap, and for an OpenAI judge its price per 1M tokens (filled from `ragas.prices`, else required; above 0, since at 0 `eval` would estimate $0 and the cost cap would never stop a paid run) |
+
+The primary embedder can't be compared with itself, and the baseline must be a setup of the chosen methods and overlaps. So changing the primary, a method or an overlap can hide what was chosen in those two fields. It stays chosen, and comes back when the change is undone.
+
+**Only the judge may be paid,** since the UI asks to confirm a price only for `eval`: the three local roles are always on Ollama here, and a source that has one on another provider can't be saved from. Not on the form: the seed, parsing details, the fuzzy match threshold, the prompts, new embedding models and server settings. They can be added to the saved file by hand.
+
+**How the file is made** (`ui/setup.py`). The source is read as a plain dict with its `extends` chain applied, and only the fields whose value the user changed are set in it, so a setting the form doesn't show stays as the source has it. The file holds the difference to `default.yaml`, whatever the source is (`setup.overlay`, the inverse of `config.merge_config`):
+```yaml
+# Made by the UI's Setup screen, starting from default.yaml.
+extends: default.yaml
+run_id: "size300-v1.0"
+paths:
+  data_dir: data/size300-v1.0
+chunking:
+  target_tokens: 300
+```
+It is opened for creation only, then loaded as any config is; one that can't be written in full or doesn't pass is removed again.
+
+**At the bottom** are a review of every setting that differs from the source (now and new), the text of the file that would be saved, the data folder, the name and "Save as a new experiment". The settings are checked as they are filled in, by the schema and by the form's own rules, and each problem is a sentence by the button. A click with a problem saves nothing and says why. A name is refused as in [a refused stage](#a-refused-stage)'s new experiment.
+
+**The data folder.** When a change decides what is in the data folder, the new experiment gets one of its own, `data/<name>`, and the page names the settings. Every setting counts but these: `run_id`, `paths.data_dir`, `runs_dir` and `llm_cache_dir`, `retrieval`, `ragas`, `analysis`, `ollama`, the answer generator, the judge and the answer prompt. A collection only left out builds nothing either. A new folder starts empty, so every stage runs again from parse; copying documents and questions into it is a later item. Without such a change the experiment keeps the source's data folder, unless "A data folder of its own" is ticked. With a folder of its own, `embedding.cache_dir` and `weaviate.namespace` are left out, so it has its own vectors and collections; a name whose folder or collections another config has is refused, so nothing is shared. An experiment that keeps the finished study's folder has [locked stages](#the-finished-study-is-read-only), which the page says.
+
+**After a save** the new experiment is selected, the page says which file it wrote, and the Run screen starts its stages. A half-filled form survives a visit to another screen. It starts fresh after a save, when another experiment is selected, and when the source file changed on disk (the page says so).
+
 ## The Run screen
 
-**The experiment.** The selector lists every `configs/*.yaml` as `<run_id> (<file>)`, and keeps the choice in the URL (`?config=<file>`), so a reload keeps it. The Run and Results screens share it (`ui/selector.py`): Run → Results → Run keeps the experiment. A change of page clears the URL's parameters, and Streamlit drops a widget's state when a run doesn't draw it, so the choice is also kept in a plain session key that the selector is set from. A config that fails to load shows its error and nothing else.
+**The experiment.** The selector lists every `configs/*.yaml` as `<run_id> (<file>)`, and keeps the choice in the URL (`?config=<file>`), so a reload keeps it. The Setup, Run and Results screens share it (`ui/selector.py`): Run → Results → Run keeps the experiment. A change of page clears the URL's parameters, and Streamlit drops a widget's state when a run doesn't draw it, so the choice is also kept in a plain session key that the selector is set from. A config that fails to load shows its error and nothing else.
 
 **A row per stage** of `chunkeval status` (`parse` to `report`; `export-ragas` and `remove-corpus` stay on the command line):
 - its state and summary, and under them the detail lines `chunkeval status` gives, which is where an `unknown` says why (on `full_data-v1.0`, `chunk` and `filter-qa` are `unknown`: their outputs predate the records that say how they were made);
@@ -31,6 +68,8 @@ At the top: how the config differs from the one the run recorded, and `chunkeval
 - from the repo root, with `PYTHONUNBUFFERED=1`.
 
 Two files per stage under `runs/<run_id>/ui/`: `<stage>.console.log`, replaced at each start, and `<stage>.json`, the launch record (`argv`, `options`, `pid`, `started`).
+
+Two configs with the same run_id share these records, so `launch` also refuses a command whose `--config` doesn't say what the shown experiment's config says.
 
 ### Evaluating (`eval`)
 
@@ -58,6 +97,8 @@ Two files per stage under `runs/<run_id>/ui/`: `<stage>.console.log`, replaced a
 - A record whose time can't be compared with the dry run's (one with a time zone offset, next to the screen's local times) is "can't tell" too, and so is an estimate whose times can't be compared with its record's: that is "not an estimate", never an error of the page.
 - there is **no age limit**: the above cover what the screen can see (a config setting, a stage that ran), any other changed setting is refused by the stage's own run guard, and what it can't see (a code update, a lost judge cache) is caught by the stage itself, which compares its fresh estimate with the confirmed amount (above). The judge cache only grows otherwise, which lowers the cost.
 
+The estimate must also have been made with the config file of the experiment shown: with another config of the same run_id the row says so and has no run button.
+
 **What the run is.** The dry run's launch argv without `--dry-run` and without `--accept-config`: exactly the corpora and pilot that were estimated, and never an `--accept-config` the user didn't click for this run. It ends with `--confirmed-usd <the estimate's cost_usd>`, the amount on the button (0 for the "nothing to pay" ones, which are launched the same way), and the launch record's options hold it too. The widgets are not read for it.
 
 **The stage holds itself to that amount.** `eval --confirmed-usd USD` (a finite amount, 0 or more) makes `ragas_eval.run` refuse, after it has written `estimate.json` and before any judge call, when its own fresh estimate is above the amount by more than one cent (`ragas_eval.CONFIRM_MARGIN_USD`). It fails with a text naming both amounts and saying to estimate again, and nothing is paid. This catches what no file the screen reads shows: a code update that changes the Ragas version, `RAGAS_EVAL_VERSION` or a judge prompt (all part of every call's cache key), or a judge cache file that was lost. `ragas.max_cost_usd` stays the hard cap and is checked first. The button's key holds the estimate's `written` stamp, so a click on a button drawn for one estimate can't start a run for another, and the stamp is passed to `launch`. The button isn't drawn while the start buttons are off, or while a process started here has no progress record of its own yet (the old dry run isn't current then).
@@ -83,7 +124,7 @@ A Stop button is in the row of the stage that holds the lock, when the lock's `r
 ### A refused stage
 
 When a stage's last record is `refused`, its `error` (the guards' text, naming every change) is shown as it is, with two choices:
-- **Accept the change and run again:** the same command as the refused start, with `--accept-config`. For `eval` it reads **"Accept the change and estimate again"** and never starts a paid run: the argv loses any `--confirmed-usd` and gets `--dry-run` when it lacks it (the new launch record's options lose the amount too, so they match the argv), and the amount is confirmed afterwards as above. It is offered only when the refused record's pid is the one in the stage's launch record, so nobody accepts a replacement for options other than the ones they were shown; otherwise the screen says to run the stage from here once more to get the choice.
+- **Accept the change and run again:** the same command as the refused start, with `--accept-config`. For `eval` it reads **"Accept the change and estimate again"** and never starts a paid run: the argv loses any `--confirmed-usd` and gets `--dry-run` when it lacks it (the new launch record's options lose the amount too, so they match the argv), and the amount is confirmed afterwards as above. It is offered only when the refused record's pid is the one in the stage's launch record, so nobody accepts a replacement for options other than the ones they were shown; otherwise the screen says to run the stage from here once more to get the choice. Nor is it offered when the launch on record was for another config file: configs with the same run_id share the records. A [locked stage](#the-finished-study-is-read-only) has no Accept.
 - **Start a new experiment:** a name and a checkbox, "a data folder of its own", on by default when the refused stage has a data guard (`parse`, `chunk`, `embed`, `filter-qa`). A new data folder starts empty, so every stage runs again from parse. It writes `configs/<name>.yaml`:
   ```yaml
   # Made by the UI from default.yaml.
@@ -91,12 +132,44 @@ When a stage's last record is `refused`, its `error` (the guards' text, naming e
   run_id: "<name>"
   paths:
     data_dir: "data/<name>"      # only with the checkbox
+  embedding:
+    cache_dir: null              # only with the checkbox, when the base sets one
+  weaviate:
+    namespace: null              # only with the checkbox, when the base sets one
   ```
-  The name starts with a letter and holds only letters, digits, `-`, `_` and `.`. It is refused when `configs/<name>.yaml`, `runs/<name>`, any config with that run_id, or (with the checkbox) `data/<name>` exists. A file is never overwritten, and one that doesn't pass `config.load_config` is removed again and its error shown. The selector then switches to the new experiment. Copying valid data into the new folder is a later item.
+  With the checkbox the new experiment so has vectors and collections of its own, whatever the base writes out.
+  The name starts with a letter and holds only letters, digits, `-`, `_` and `.`. It is refused when `configs/<name>.yaml`, `runs/<name>`, any config with that run_id, or (with the checkbox) `data/<name>` exists. "Any config", here and below, is every one the selector lists, so also the `--config` of `chunkeval ui` wherever it is, and the one the new experiment is made from. It is also refused when it is the finished study's `run_id`. With the checkbox the folder must be the experiment's own, so the name is refused too when:
+  - `data/<name>` is a folder of `data/`'s own layout (`corpora`, `parsed`, `chunks`, `embeddings`, `qa`, `llm_cache`);
+  - a config already uses `data/<name>`, as data folder or vector cache, also while nothing is in it;
+  - another config has the same Weaviate namespace (`a-b` and `a.b` both give `a_b`) or one of the same collection names (`size` with a collection `hard_papers` and `size_hard` with `papers` both give `Size_hard_papers_…`). Capitals don't make another name. Names that only start alike (`size512`, `size512-v2`) are fine.
+
+  A file is never overwritten. One that can't be written in full, or doesn't pass `config.load_config`, is removed again and its error shown. The selector then switches to the new experiment. Copying valid data into the new folder is a later item.
 
 ### The finished study is read-only
 
-`full_data-v1.0` (`runner.READ_ONLY_RUNS`) is read-only, as decided by the user: every stage run on it is refused once, and `--accept-config` would replace its `config.yaml`, which changes the finished study's files. For a config with that `run_id` the screen has no Run, Estimate, Stop, Accept or New-experiment button and no option widgets, and says so at the top. Its states, details, last runs, progress and logs show as for any run, and the UI writes nothing under its folder (not even `ui/`; `launch` refuses it too). To work on something of your own, make a config in `configs/` with a new `run_id` and a data folder of its own ([configs for other experiments](development.md#configs-for-other-experiments)). Reading its results isn't affected. The rule goes by `run_id` only: a config written by hand with another `run_id` and `paths.data_dir: data` still gets the Run button, and Accept after a refusal or the Recreate option, for the stages that write into the study's data folder (the guards refuse first for `parse`, `chunk`, `embed` and `filter-qa`); see [future work](future-work.md#locking-the-stages-that-write-into-the-finished-studys-data-folder-ui).
+`full_data-v1.0` (`runner.READ_ONLY_RUNS`) is read-only, as decided by the user: every stage run on it is refused once, and `--accept-config` would replace its `config.yaml`, which changes the finished study's files. For a config with that `run_id` the screen has no Run, Estimate, Stop, Accept or New-experiment button and no option widgets, and says so at the top. Its states, details, last runs, progress and logs show as for any run, and the UI writes nothing under its folder (not even `ui/`; `launch` refuses it too). To work on something of your own, make a new experiment on the [Setup screen](#the-setup-screen), or write a config by hand ([configs for other experiments](development.md#configs-for-other-experiments)). Reading its results isn't affected. That rule goes by `run_id`, so it isn't the only one.
+
+**Locked stages.** A config with another `run_id` can still write into the finished study's data: one that only changes a later setting shares its data folder `data/`. The UI locks the stages that would (`runner.locked_reason`, decided 2026-12-22):
+
+| Stage | Locked when |
+|---|---|
+| `parse`, `chunk`, `embed`, `index`, `gen-qa`, `filter-qa` | `paths.data_dir` is the repo's `data/`; paths are compared resolved, so another spelling or a link is the same folder |
+| `embed`, `filter-qa` | also when the vector cache (`embedding.cache_dir`) is `data/embeddings` |
+| `index` | also when the collection namespace is empty (`weaviate.namespace: ""`), which is the finished study's collections |
+| `retrieve` | only when it would replace the study's cached question vectors (`data/embeddings/queries/`) |
+
+**`retrieve`** keeps the question vectors of each embedder and collection in the vector cache, and makes them anew when the query settings (model, revision, query prompt) or the questions differ from those they were made with. No data guard asks first. So it is locked for a config whose cache is the study's and where the settings or questions of *any* of its embedders differ, also one that isn't in `retrieval.embedders`, since the screen's option can choose it; and when that can't be told (a record or the questions can't be read). A config that shares `data/` with the study's embedding settings, such as one for hybrid search or another k, can run it: that is what sharing is for. The check reads the records and `qa/filtered.jsonl`, and loads no model, torch or weaviate.
+
+`audit`, `answer`, `eval` and `report` are never locked. A locked stage's row has no Run button, no option widgets and no Accept (so no Recreate either); it says "locked", and a note above the rows says which stages are locked and why. Its state, details, last run, progress, log, the Stop button while it runs, and after a refusal the text and the "Start a new experiment" form stay. `launch` refuses a locked stage too, before anything is written. The command line is unchanged.
+
+**What the note says to do** depends on the reason:
+
+| Locked because | The note |
+|---|---|
+| the data folder is the study's | the stages with a Run button work on the study's data as it is; to build other data, make an experiment with a data folder of its own on the [Setup screen](#the-setup-screen) |
+| the vector cache is the study's, or `retrieve` would replace its question vectors | give the experiment a vector cache of its own (`embedding.cache_dir`); a new experiment with a data folder of its own has one |
+| the collection namespace is empty | give the experiment collections of its own (`weaviate.namespace`) |
+| it can't be told what `retrieve` would replace | it stays locked while that can't be told; with a vector cache of its own there is nothing to tell |
 
 ## The Results screen
 
@@ -139,7 +212,7 @@ Checked against run exp-a (default.yaml).
 ```
 Each line has a state: **✓ green** is ok, **! orange** is a problem that needs attention (Weaviate starting, a key missing or rejected, a model not pulled), **✗ red** is down, **– gray** is not needed by this config. The panel reruns every 15 s by itself, and "Check again" does it now. It is a fragment of its own: the Run screen's 2 s refresh is untouched.
 
-**Which config.** The experiment selected on the Run or Results screen (the selector's `st.session_state["experiment"]`, else the kept choice), else the one the page shows first (the `?config=` of the URL, the `--config` of `chunkeval ui`, `default.yaml`). A caption names it with its run_id. When it can't be loaded the panel says so, and still shows the GPU and which keys are set; the lines that need the config (Weaviate's host and port, the Ollama models, which keys are needed) say they can't be checked.
+**Which config.** The experiment selected on the Setup, Run or Results screen (the selector's `st.session_state["experiment"]`, else the kept choice), else the one the page shows first (the `?config=` of the URL, the `--config` of `chunkeval ui`, `default.yaml`). A caption names it with its run_id. When it can't be loaded the panel says so, and still shows the GPU and which keys are set; the lines that need the config (Weaviate's host and port, the Ollama models, which keys are needed) say they can't be checked.
 
 **What each check does.** All are read-only, with about 2 s per request (a service that is down on this machine refuses at once), and a service's further requests are skipped once its first one fails. A check that raises is shown as that check's problem, never as an error of the page.
 - **Weaviate**, plain HTTP to the config's `weaviate.host` and `port`, without importing the client: `GET /v1/.well-known/ready` (no key needed) says whether it answers, and 503 means it is starting. Then, when `WEAVIATE_API_KEY` is set, `GET /v1/meta` with the key in the `Authorization` header gives the version and whether the key is accepted. A 401 says the container started with another key: restart it with `docker compose up -d` after changing `.env` (as `indexing.connect` does). No key is a problem that names the stages that need it (`index`, `retrieve`).
@@ -152,4 +225,4 @@ Each line has a state: **✓ green** is ok, **! orange** is a problem that needs
 
 ## Code
 
-`ui/runner.py` has the logic and never imports Streamlit (nor ragas: the estimate's path is `config.estimate_path`); `ui/run_page.py` draws; `ui/selector.py` is the experiment selector of both screens; `ui/app.py` is the Streamlit entry (`st.navigation`, where a later screen adds its page, and below it in the sidebar the system panel). The Results screen is the same split: `ui/results.py` reads the report and works out names, order, colours and the charts' data without Streamlit; `ui/results_page.py` draws it, with Altair (which Streamlit ships). Neither imports `chunkeval.analysis`, pandas or Altair at the top, since `app.py` loads both pages at the start. The page reaches everything outside itself through `runner.Services` (the configs folder, the registry, the command prefix, the status subprocess, the launcher; `start` passes the estimate's `written` stamp to `launch` for a real `eval` only), which is how the tests replace them. The system check is the same split: `ui/system.py` has the checks and the Weaviate start and never imports Streamlit, weaviate, torch or ragas; `ui/system_panel.py` draws them in `with st.sidebar:` (a fragment can't call `st.sidebar` itself). It reaches HTTP, subprocesses (nvidia-smi, docker), the secrets and `shutil.which` through `system.World`, which a test replaces. Tests: [testing.md](testing.md).
+`ui/runner.py` has the logic and never imports Streamlit (nor ragas: the estimate's path is `config.estimate_path`); `ui/run_page.py` draws; `ui/selector.py` is the experiment selector of the screens; `ui/app.py` is the Streamlit entry (`st.navigation`, where a later screen adds its page, and below it in the sidebar the system panel). The Setup screen is the same split: `ui/setup.py` has the form's logic, the difference to `default.yaml`, the data folder rule and the save, without Streamlit (the name checks and the creation-only write are `runner`'s); `ui/setup_page.py` draws the form in a fragment, with the experiment, a digest of its settings and a count of saves in the widget keys. The Results screen is the same split: `ui/results.py` reads the report and works out names, order, colours and the charts' data without Streamlit; `ui/results_page.py` draws it, with Altair (which Streamlit ships). Neither imports `chunkeval.analysis`, pandas or Altair at the top, since `app.py` loads both pages at the start. The page reaches everything outside itself through `runner.Services` (the configs folder, the registry, the command prefix, the status subprocess, the launcher; `start` passes the estimate's `written` stamp to `launch` for a real `eval` only), which is how the tests replace them. The system check is the same split: `ui/system.py` has the checks and the Weaviate start and never imports Streamlit, weaviate, torch or ragas; `ui/system_panel.py` draws them in `with st.sidebar:` (a fragment can't call `st.sidebar` itself). It reaches HTTP, subprocesses (nvidia-smi, docker), the secrets and `shutil.which` through `system.World`, which a test replaces. Tests: [testing.md](testing.md).

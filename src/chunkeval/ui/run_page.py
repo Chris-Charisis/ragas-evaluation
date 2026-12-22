@@ -7,12 +7,17 @@ cheap. `chunkeval status` is not: it is a subprocess of about 7 s on the finishe
 first shown, after a stage ends (one started here or one that was seen running) and on "Check again"; its result is
 kept per experiment in the session.
 
-Which buttons exist: none for a read-only run (`runner.READ_ONLY_RUNS`). Otherwise every start button is off while a
+Which buttons exist: none for a read-only run (`runner.READ_ONLY_RUNS`). A locked stage (`runner.locked_reason`: it
+would write into the finished study's data) has no Run button, no options and no Accept; its row says "locked", and a
+note above the rows says why. Otherwise every start button is off while a
 stage runs or a process started here hasn't exited (`runner.activity`), and a Stop button is in the row of the stage
 that holds the lock when the lock is this experiment's. `eval` has "Estimate cost" (`eval --dry-run`), and, only
 while `runner.current_estimate` holds, a run button that carries the dollar amount: clicking it is the confirmation
 (plan item 2.2). Its key holds the estimate's `written` stamp, which is passed on to `launch`, so a click on a button
 drawn for one estimate can never start a run for another; it isn't drawn while the start buttons are off.
+
+Configs with the same run_id share the launch records, so neither Accept nor the paid run is offered when the record
+on which it rests is of a command for another config file than the experiment shown (`runner.config_of`).
 
 Reads:  everything `runner` reads
 Writes: through `runner` only
@@ -22,7 +27,7 @@ from __future__ import annotations
 
 import sys
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import streamlit as st
 
@@ -36,8 +41,8 @@ STATE_COLOR = {"up_to_date": "green", "partial": "orange", "stale": "red", "miss
 RECORD_COLOR = {"running": "blue", "done": "green", "failed": "red", "stopped": "orange", "refused": "red"}
 READ_ONLY_NOTE = ("This is the finished study and is read-only here: nothing on this screen starts, stops or changes a "
                   "stage of it, and the UI writes nothing under its folder. To work on something of your own, make a "
-                  "config in `configs/` with a new `run_id` and a data folder of its own (`paths.data_dir`); see "
-                  "`docs/ui.md`, section \"The finished study is read-only\".")
+                  "new experiment on the Setup screen; see `docs/ui.md`, section \"The finished study is "
+                  "read-only\".")
 START_WINDOW = 30           # seconds a process started here may take to write its progress record (it writes it right
                             # after its log file opens); longer, and "starting" would be false
 NO_RECORD_NOTE = ("No progress record of this process could be read here (it wasn't written: the stage's progress "
@@ -92,12 +97,15 @@ def _live(svc: runner.Services, experiment: runner.Experiment) -> None:
                       help="Run `chunkeval status` again: what is up to date, stale or missing")
     result = _status(svc, experiment, act, again)
     _notices(cfg, result, act, read_only)
+    locked = {s: reason for s in runner.stages_shown() if (reason := runner.locked_reason(cfg, s))}
+    if locked:
+        st.warning(_locked_note(locked))
 
     now = datetime.now()
     report = result.report
     by_stage = {s["stage"]: s for s in report["stages"] if isinstance(s, dict)} if report else {}
     for stage in runner.stages_shown():
-        _row(svc, experiment, cfg, stage, by_stage.get(stage), act, read_only, now)
+        _row(svc, experiment, cfg, stage, by_stage.get(stage), act, read_only, stage in locked, now)
 
 
 def _status(svc: runner.Services, experiment: runner.Experiment, act: runner.Activity,
@@ -148,12 +156,52 @@ def _notices(cfg: Config, result: runner.StatusResult, act: runner.Activity, rea
             st.caption("There is no Stop button, since the lock doesn't say which process to stop.")
 
 
+def _locked_note(locked: dict[str, str]) -> str:
+    """Which stages are locked and why (one line for each reason), and what to do about each."""
+    reasons: dict[str, list[str]] = {}
+    for stage, reason in locked.items():
+        reasons.setdefault(reason, []).append(stage)
+    lines = "\n".join(f"- **{', '.join(stages)}**: {reason}." for reason, stages in reasons.items())
+    return ("Locked here, so that the finished study's data can't be replaced:\n\n" + lines + "\n\n"
+            + " ".join(_ways_on(locked)))
+
+
+def _ways_on(locked: dict[str, str]) -> list[str]:
+    """What to do about the reasons shown, one sentence or two for each kind. Only an experiment on the study's data
+    folder has its open stages work on the study's data; the others have a folder of their own already, and a setting
+    is what is in the way."""
+    def stages(wanted: Callable[[str], bool]) -> str:
+        """Those locked for a wanted reason, as "`a`, `b` and `c`"; "" for none."""
+        *first, last = [f"`{stage}`" for stage, reason in locked.items() if wanted(reason)] or [""]
+        return f"{', '.join(first)} and {last}" if first else last
+
+    ways = []
+    if stages(lambda r: r == runner.IN_STUDY_DATA):
+        ways.append("The stages with a Run button work on the study's data as it is. To build other data, make an "
+                    "experiment with a data folder of its own on the Setup screen.")
+    if names := stages(lambda r: r in (runner.IN_STUDY_VECTORS, runner.REPLACES_QUERIES)):
+        ways.append(f"To unlock {names}, give the experiment a vector cache of its own (`embedding.cache_dir`); a new "
+                    "experiment with a data folder of its own has one.")
+    if names := stages(lambda r: r == runner.IN_STUDY_COLLECTIONS):
+        ways.append(f"To unlock {names}, give the experiment collections of its own (`weaviate.namespace`).")
+    if names := stages(lambda r: r.startswith(runner.CANT_TELL_QUERIES)):
+        ways.append(f"{names} stays locked while that can't be told; with a vector cache of its own "
+                    "(`embedding.cache_dir`) there is nothing to tell.")
+    return ways
+
+
+def _config_name(argv: list[str]) -> str:
+    """The config a command is for, as a message names it."""
+    named = runner.config_from_argv(argv)
+    return config.shown_path(named) if named else "no config"
+
+
 def _color(text: str, color: str) -> str:
     return f":{color}[{text}]"
 
 
 def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage: str, info: dict[str, Any] | None,
-         act: runner.Activity, read_only: bool, now: datetime) -> None:
+         act: runner.Activity, read_only: bool, locked: bool, now: datetime) -> None:
     try:
         record, unreadable = progress.read(cfg, stage), None
     except OSError as e:                    # only when the lock file can't be opened (progress.read)
@@ -171,6 +219,9 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
     # started here has no record yet, the old dry run's record is not current.
     check = (runner.current_estimate(cfg) if stage == "eval" and not read_only and act.reason is None and not unrecorded
              else None)
+    if check is not None and check.current and not runner.config_of(check.argv, experiment.path):
+        check = runner.EstimateCheck(False, f"the estimate was made with {_config_name(check.argv)}, another config "
+                                            "with this run_id; estimate the cost again")
 
     with st.container(border=True):
         head = st.container()
@@ -191,8 +242,8 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
         if unrecorded and not starting:
             st.text(NO_RECORD_NOTE)
         if record and record.get("status") == "refused" and not unrecorded:
-            _refusal(svc, experiment, cfg, stage, record, launched, act, read_only)
-        if not read_only and runner.offered_options(stage):
+            _refusal(svc, experiment, cfg, stage, record, launched, act, read_only, locked)
+        if not read_only and not locked and runner.offered_options(stage):
             options = _options(cfg, experiment, stage)
         _log(cfg, stage, record, launched)
 
@@ -214,7 +265,7 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
                 state.markdown(_color("not checked", "gray"))
             summary.text(str(info.get("summary", "")) if info else "")
             with action:
-                _buttons(svc, experiment, cfg, stage, options, act, mine, read_only, check)
+                _buttons(svc, experiment, cfg, stage, options, act, mine, read_only, locked, check)
 
 
 def _age(item: runner.Launched, now: datetime) -> float:
@@ -337,7 +388,8 @@ def _options(cfg: Config, experiment: runner.Experiment, stage: str) -> dict[str
 
 
 def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage: str, options: dict[str, Any],
-             act: runner.Activity, mine: bool, read_only: bool, check: runner.EstimateCheck | None = None) -> None:
+             act: runner.Activity, mine: bool, read_only: bool, locked: bool,
+             check: runner.EstimateCheck | None = None) -> None:
     if read_only:
         return
     key = f"{experiment.key}:{stage}"
@@ -349,6 +401,9 @@ def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
             result = runner.stop(cfg, act.holder["pid"], svc.registry)
             st.session_state["notice"] = None if result.sent else result.message
             st.rerun(scope="fragment")
+        return
+    if locked:
+        st.text("locked")
         return
     off = act.reason is not None
     if stage == "eval":
@@ -397,14 +452,21 @@ def _start(svc: runner.Services, experiment: runner.Experiment, cfg: Config, sta
 # --------------------------------------------------------------------------------------
 
 def _refusal(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage: str, record: dict[str, Any],
-             launched: dict[str, Any] | None, act: runner.Activity, read_only: bool) -> None:
-    """The guards' text as it is, and the two ways on: accept the change, or start a new experiment."""
+             launched: dict[str, Any] | None, act: runner.Activity, read_only: bool, locked: bool) -> None:
+    """The guards' text as it is, and the two ways on: accept the change, or start a new experiment. A locked stage has
+    the second one only."""
     st.error("The stage was refused, nothing was written:")
     st.code(str(record.get("error") or ""), language=None, wrap_lines=True)
     if read_only:
         return
     key = f"{experiment.key}:{stage}"
-    if runner.own_record(record, launched) and launched is not None:
+    ours = launched is not None and runner.own_record(record, launched)
+    if locked:
+        pass                                # accepting would start the locked stage
+    elif ours and not runner.config_of(launched["argv"], experiment.path):
+        st.caption(f"The refused command was for `{_config_name(launched['argv'])}`, another config with the same "
+                   "run_id, so it isn't offered here. Run the stage from here once more to get the choice.")
+    elif ours:
         if stage == "eval":                 # never a paid run: it estimates again, and the amount is confirmed after
             if st.button("Accept the change and estimate again", key=f"accept:{key}", disabled=act.reason is not None,
                          help="The same command as the refused one, as a dry run (nothing is paid), with "
@@ -430,8 +492,9 @@ def _refusal(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
         submitted = st.form_submit_button("Start a new experiment")
     if submitted:
         try:
-            made = runner.new_experiment(svc.configs_dir, experiment.path, cfg, name, own, svc.data_root)
-        except runner.ExperimentError as e:
+            made = runner.new_experiment(svc.configs_dir, experiment.path, cfg, name, own, svc.data_root,
+                                         svc.default_config)
+        except (runner.ExperimentError, OSError) as e:     # OSError: such as a name too long for a file
             st.error(str(e))
             return
         st.session_state["switch_to"] = runner.experiment_key(made, svc.configs_dir)

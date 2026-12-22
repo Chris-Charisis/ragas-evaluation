@@ -2,7 +2,7 @@
 models the config uses, the GPU's memory, and which keys are set, never their values (plan item 2.3, docs/ui.md). It
 only draws; what it checks is in `system.py`, which has no Streamlit in it.
 
-Which config it checks against: the experiment selected on the Run or Results screen (the two keys of `selector.py`:
+Which config it checks against: the experiment selected on a screen (the two keys of `selector.py`:
 the selector's own, else the kept one, since a page change drops the former), else the one the page would show first
 (the `?config=` of the URL, the `--config` of `chunkeval ui`, `default.yaml`). A caption says which. When that config
 can't be loaded the panel says so and still shows the GPU and which keys are set; the lines that need the config say

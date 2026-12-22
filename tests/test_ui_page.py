@@ -1,7 +1,7 @@
 """ui/run_page.py — the Run screen, with Streamlit's AppTest: the experiment selector, a row per stage, the busy rule
 on the buttons, Stop, a refused stage with its two choices, a new experiment, an estimate told from a finished
-evaluation, the paid run of `eval` (its button carries the amount, and only a current estimate has one), and the
-finished study as read-only.
+evaluation, the paid run of `eval` (its button carries the amount, and only a current estimate has one), the
+finished study as read-only, and the locked stages of another experiment on its data folder.
 
 Offline, under tmp_path (`ui_configs`: the configs folder, runs and data are temp dirs). `chunkeval status` and the
 launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a stage or signals a process.
@@ -98,10 +98,16 @@ def write_record(cfg, stage, **fields):
     return record
 
 
+def config_file(cfg) -> str:
+    """The config of the experiment shown (`services`: configs/default.yaml of the temp folder), as a launch from the
+    screen names it."""
+    return str(cfg.paths.runs_dir.parent / "configs" / "default.yaml")
+
+
 def write_launch(cfg, stage, pid, argv=None, options=None):
     path = runner.launch_path(cfg, stage)
     path.parent.mkdir(parents=True, exist_ok=True)
-    argv = argv or ["py", "-m", "chunkeval.cli", stage, "--config", "c.yaml", "--limit", "2"]
+    argv = argv or ["py", "-m", "chunkeval.cli", stage, "--config", config_file(cfg), "--limit", "2"]
     path.write_text(json.dumps({"stage": stage, "run_id": cfg.run_id, "argv": argv, "options": options or {"limit": 2},
                                 "pid": pid, "started": "2026-12-19T10:00:00"}), encoding="utf-8")
     return argv
@@ -859,7 +865,7 @@ def test_the_pilot_widget_reaches_the_dry_runs_argv(services, fakes, ui_configs)
 def test_a_paid_eval_that_was_refused_offers_an_estimate_not_a_paid_run(services, fakes, ui_configs):
     cfg = ui_configs.load()
     refuse(cfg, "eval")
-    paid = write_launch(cfg, "eval", pid=4242, argv=["py", "-m", "chunkeval.cli", "eval", "--config", "c.yaml",
+    paid = write_launch(cfg, "eval", pid=4242, argv=["py", "-m", "chunkeval.cli", "eval", "--config", config_file(cfg),
                                                       "--corpus", "papers", "--pilot", "5"],
                         options={"corpora": ["papers"], "pilot": 5})
     at = open_page(services)
@@ -877,19 +883,19 @@ def test_accept_after_a_refused_paid_eval_records_no_amount(services, fakes, ui_
     record's options must not claim one either."""
     cfg = ui_configs.load()
     refuse(cfg, "eval")
-    write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", "c.yaml", "--corpus", "papers",
+    write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", config_file(cfg), "--corpus", "papers",
                                               "--confirmed-usd", "9.1432"],
                  options={"corpora": ["papers"], "confirmed_usd": 9.1432})
     open_page(services).button(key="accept:default.yaml:eval").click().run()
     (started,) = fakes.started
-    assert started["argv"] == ["py", "eval", "--config", "c.yaml", "--corpus", "papers", "--dry-run", "--accept-config"]
+    assert started["argv"] == ["py", "eval", "--config", config_file(cfg), "--corpus", "papers", "--dry-run", "--accept-config"]
     assert started["options"] == {"corpora": ["papers"], "dry_run": True}             # no confirmed_usd
 
 
 def test_a_refused_dry_run_is_not_asked_for_twice(services, fakes, ui_configs):
     cfg = ui_configs.load()
     refuse(cfg, "eval")
-    argv = write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", "c.yaml", "--dry-run"],
+    argv = write_launch(cfg, "eval", pid=4242, argv=["py", "eval", "--config", config_file(cfg), "--dry-run"],
                         options={"dry_run": True})
     open_page(services).button(key="accept:default.yaml:eval").click().run()
     assert fakes.started[0]["argv"] == [*argv, "--accept-config"]
@@ -1052,6 +1058,7 @@ def test_the_finished_study_has_no_buttons_no_widgets_and_gets_nothing_written(s
     assert not at.multiselect and not at.number_input and not at.checkbox and not at.text_input
     text = shown(at)
     assert "finished study and is read-only" in text and "docs/ui.md" in text
+    assert "a new experiment on the Setup screen" in text
     assert "nothing recorded how it was made" in [t.value for t in at.text]    # state, details, last runs still show
     assert REFUSAL in [c.value for c in at.code]
     assert any(t.startswith("Estimate, nothing was judged") for t in [t.value for t in at.text])
@@ -1071,6 +1078,107 @@ def test_the_finished_study_never_gets_a_ui_folder(services, ui_configs):
 
 
 # --------------------------------------------------------------------------------------
+# The stages that would write into the finished study's data are locked
+# --------------------------------------------------------------------------------------
+
+LOCKED = ["parse", "chunk", "embed", "index", "gen-qa", "filter-qa"]
+
+
+@pytest.fixture
+def study(tmp_path, monkeypatch) -> Path:
+    folder = tmp_path / "study_data"
+    monkeypatch.setattr(runner, "STUDY_DATA_DIR", folder)
+    return folder
+
+
+def on_study_data(ui_configs, study=None, **weaviate):
+    """default.yaml rewritten: on the study's data folder (`study`), and/or with these weaviate settings."""
+    path = ui_configs.configs_dir / "default.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if study:
+        raw["paths"]["data_dir"] = str(study)
+    raw["weaviate"].update(weaviate)
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return ui_configs.load()
+
+
+def stage_widgets(at, stage):
+    """The keys of the start buttons, Accept and option widgets of a stage's row."""
+    found = [b.key for b in at.button] + [w.key for kind in (at.multiselect, at.number_input, at.checkbox)
+                                          for w in kind]
+    return [k for k in found if k in (f"run:default.yaml:{stage}", f"accept:default.yaml:{stage}",
+                                      f"estimate:default.yaml:{stage}") or k.startswith(f"default.yaml:{stage}:")]
+
+
+def test_the_locked_stages_have_no_run_option_or_accept_and_the_page_says_why(services, ui_configs, study, fakes):
+    on_study_data(ui_configs, study)
+    at = open_page(services)
+    assert not at.exception, at.exception
+    for stage in LOCKED:
+        assert stage_widgets(at, stage) == [], stage
+    for stage in ("audit", "retrieve", "answer", "report"):
+        assert f"run:default.yaml:{stage}" in stage_widgets(at, stage)
+    assert "estimate:default.yaml:eval" in stage_widgets(at, "eval")
+    assert "default.yaml:retrieve:corpora" in stage_widgets(at, "retrieve")
+    assert "default.yaml:answer:corpora" in stage_widgets(at, "answer")
+    assert [t.value for t in at.text].count("locked") == len(LOCKED)
+    (note,) = [w.value for w in at.warning if "Locked here" in w.value]
+    assert "**parse, chunk, embed, index, gen-qa, filter-qa**: the data folder is the finished study's (`data/`)." in note
+    assert "The stages with a Run button work on the study's data as it is." in note
+    assert "To build other data, make an experiment with a data folder of its own on the Setup screen." in note
+    assert len(fakes.fetched) == 1 and ":gray[missing]" in shown(at)        # states, details and logs as ever
+
+
+def test_an_experiment_with_its_own_data_folder_has_no_lock(services, study):
+    at = open_page(services)
+    assert not any("Locked here" in w.value for w in at.warning) and "locked" not in [t.value for t in at.text]
+    for stage in LOCKED:
+        assert f"run:default.yaml:{stage}" in stage_widgets(at, stage)
+
+
+def test_an_empty_namespace_locks_only_index(services, ui_configs, study):
+    on_study_data(ui_configs, namespace="")
+    at = open_page(services)
+    assert stage_widgets(at, "index") == [] and "run:default.yaml:parse" in stage_widgets(at, "parse")
+    (note,) = [w.value for w in at.warning if "Locked here" in w.value]
+    assert "**index**: with an empty `weaviate.namespace`" in note and "parse" not in note
+
+
+@pytest.mark.parametrize("stage", ["parse", "filter-qa"])
+def test_a_refused_locked_stage_offers_a_new_experiment_but_no_accept(services, ui_configs, study, fakes, stage):
+    cfg = on_study_data(ui_configs, study)
+    refuse(cfg, stage)
+    write_launch(cfg, stage, pid=4242)
+    at = open_page(services)
+    assert REFUSAL in [c.value for c in at.code]
+    assert stage_widgets(at, stage) == []
+    assert not any("Run the stage from here once more" in c.value for c in at.caption)
+    assert at.text_input(key=f"name:default.yaml:{stage}")
+    assert [b.label for b in at.button if b.label == "Start a new experiment"]
+    assert fakes.started == []
+
+
+def test_a_refused_stage_that_is_not_locked_keeps_accept_on_the_studys_data(services, ui_configs, study, fakes):
+    cfg = on_study_data(ui_configs, study)
+    for stage in ("retrieve", "eval"):
+        refuse(cfg, stage)
+        write_launch(cfg, stage, pid=4242)
+    at = open_page(services)
+    assert at.button(key="accept:default.yaml:retrieve").label == "Accept the change and run again"
+    assert at.button(key="accept:default.yaml:eval").label == "Accept the change and estimate again"
+
+
+def test_stop_is_still_offered_when_a_locked_stage_runs(services, ui_configs, study, kills):
+    cfg = on_study_data(ui_configs, study)
+    write_record(cfg, "index", status="running", ended=None)
+    with locked(cfg, "index"):
+        at = open_page(services)
+    assert at.button(key="stop:default.yaml:index")
+    assert [t.value for t in at.text].count("locked") == len(LOCKED) - 1
+    assert stage_widgets(at, "index") == []
+
+
+# --------------------------------------------------------------------------------------
 # The entry point
 # --------------------------------------------------------------------------------------
 
@@ -1081,3 +1189,170 @@ def test_the_app_registers_the_run_page(services, world, monkeypatch):
     assert not at.exception, at.exception
     assert [t.value for t in at.title] == ["Run"]
     assert at.selectbox(key="experiment").value == "default.yaml"
+
+
+def test_a_retrieve_that_would_replace_the_studys_question_vectors_has_no_run_button(services, ui_configs, study):
+    cfg = on_study_data(ui_configs, study)
+    (study / "qa").mkdir(parents=True)
+    (study / "qa" / "filtered.jsonl").write_text(json.dumps({
+        "id": "d:0", "doc_id": "d", "corpus": "papers", "unit_id": "0", "question": "Q?", "answer": "A.",
+        "question_type": "factoid", "evidence": []}) + "\n", encoding="utf-8")
+    path = cfg.embedding_cache_dir / "queries" / "bge_m3" / "papers.npy"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"vectors")
+    path.with_suffix(".json").write_text('{"settings": {}, "questions_sha256": ""}', encoding="utf-8")
+    at = open_page(services)
+    assert not at.exception, at.exception
+    assert stage_widgets(at, "retrieve") == [] and "run:default.yaml:answer" in stage_widgets(at, "answer")
+    (note,) = [w.value for w in at.warning if "Locked here" in w.value]
+    assert "**retrieve**: it would replace the finished study's cached question vectors" in note
+
+
+# --------------------------------------------------------------------------------------
+# Another config with the same run_id
+# --------------------------------------------------------------------------------------
+
+def other_config(ui_configs) -> str:
+    """A second config of run exp-a, which shares its launch records."""
+    return str(ui_configs.write("other"))
+
+
+def test_the_refused_command_of_another_config_is_not_offered(services, fakes, ui_configs):
+    cfg = ui_configs.load()
+    other = other_config(ui_configs)
+    refuse(cfg)
+    write_launch(cfg, "parse", pid=4242, argv=["py", "-m", "chunkeval.cli", "parse", "--config", other])
+    at = open_page(services)
+    assert "accept:default.yaml:parse" not in [b.key for b in at.button]
+    (caption,) = [c.value for c in at.caption if "another config with the same run_id" in c.value]
+    assert "other.yaml" in caption
+    assert at.text_input(key="name:default.yaml:parse") and fakes.started == []
+
+
+def test_no_paid_run_from_an_estimate_of_another_config(services, fakes, ui_configs):
+    cfg, _ = current_eval(ui_configs)
+    assert pay_buttons(open_page(services))                             # the estimate is this config's: offered
+    write_launch(cfg, "eval", pid=os.getpid(), options={"dry_run": True},
+                 argv=["py", "-m", "chunkeval.cli", "eval", "--config", other_config(ui_configs), "--dry-run"])
+    at = open_page(services)
+    assert pay_buttons(at) == []
+    assert any("No run button: the estimate was made with" in t.value and "other.yaml" in t.value for t in at.text)
+
+
+# --------------------------------------------------------------------------------------
+# A new experiment that can't be written
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name, text", [("a" * 300, "File name too long"), ("full-disk", "No space left")])
+def test_a_new_experiment_that_cant_be_written_shows_an_error(services, ui_configs, monkeypatch, name, text):
+    cfg = ui_configs.load()
+    refuse(cfg)
+
+    def open_full(*args, **kwargs):
+        if str(args[0]).endswith("full-disk.yaml"):
+            raise OSError(28, "No space left on device")
+        return open(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "open", open_full, raising=False)
+    at = open_page(services)
+    submit(at, "parse", name)
+    assert not at.exception, at.exception
+    assert any(text in e.value for e in at.error)
+    assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"]
+
+
+# --------------------------------------------------------------------------------------
+# What the note says to do, for each reason
+# --------------------------------------------------------------------------------------
+
+STUDY_DATA_WAY = ("The stages with a Run button work on the study's data as it is. To build other data, make an "
+                  "experiment with a data folder of its own on the Setup screen.")
+
+
+def locked_note(services, ui_configs, study, data_dir=None, namespace=None, cache=False, record=None) -> str:
+    """The note of default.yaml: on the study's data folder or `data_dir` of its own, with `namespace`, with the
+    study's vector `cache`, and with `record` as the study's record of the cached question vectors."""
+    path = ui_configs.configs_dir / "default.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["paths"]["data_dir"] = str(data_dir or study)
+    if namespace is not None:
+        raw["weaviate"]["namespace"] = namespace
+    if cache:
+        raw["embedding"]["cache_dir"] = str(study / "embeddings")
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    if record is not None:
+        questions = ui_configs.load().paths.data_dir / "qa" / "filtered.jsonl"
+        questions.parent.mkdir(parents=True, exist_ok=True)
+        questions.write_text(json.dumps({"id": "d:0", "doc_id": "d", "corpus": "papers", "unit_id": "0",
+                                         "question": "Q?", "answer": "A.", "question_type": "factoid",
+                                         "evidence": []}) + "\n", encoding="utf-8")
+        cached = study / "embeddings" / "queries" / "bge_m3" / "papers.npy"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"vectors")
+        cached.with_suffix(".json").write_text(record, encoding="utf-8")
+    at = open_page(services)
+    assert not at.exception, at.exception
+    (note,) = [w.value for w in at.warning if "Locked here" in w.value]
+    return note.split("\n\n")[-1]                         # what follows the reasons
+
+
+OTHER_SETTINGS = '{"settings": {}, "questions_sha256": ""}'
+CACHE_OF_ITS_OWN = ("give the experiment a vector cache of its own (`embedding.cache_dir`); a new experiment with a data "
+                    "folder of its own has one.")
+
+
+def test_on_the_studys_data_the_note_says_that_the_open_stages_work_on_it(services, ui_configs, study):
+    assert locked_note(services, ui_configs, study) == STUDY_DATA_WAY
+
+
+def test_on_the_studys_data_a_locked_retrieve_needs_a_vector_cache_of_its_own(services, ui_configs, study):
+    way = locked_note(services, ui_configs, study, record=OTHER_SETTINGS)
+    assert way == f"{STUDY_DATA_WAY} To unlock `retrieve`, {CACHE_OF_ITS_OWN}"
+
+
+def test_an_own_data_folder_with_the_studys_vector_cache_is_told_about_the_cache(services, ui_configs, study,
+                                                                                 tmp_path):
+    way = locked_note(services, ui_configs, study, data_dir=tmp_path / "mine", cache=True)
+    assert way == f"To unlock `embed` and `filter-qa`, {CACHE_OF_ITS_OWN}"
+
+
+def test_every_stage_the_cache_locks_is_named(services, ui_configs, study, tmp_path):
+    way = locked_note(services, ui_configs, study, data_dir=tmp_path / "mine", cache=True, record=OTHER_SETTINGS)
+    assert way == f"To unlock `embed`, `filter-qa` and `retrieve`, {CACHE_OF_ITS_OWN}"
+
+
+def test_an_own_data_folder_with_an_empty_namespace_is_told_about_the_namespace(services, ui_configs, study,
+                                                                                tmp_path):
+    way = locked_note(services, ui_configs, study, data_dir=tmp_path / "mine", namespace="")
+    assert way == "To unlock `index`, give the experiment collections of its own (`weaviate.namespace`)."
+
+
+def test_two_settings_in_the_way_are_both_named(services, ui_configs, study, tmp_path):
+    way = locked_note(services, ui_configs, study, data_dir=tmp_path / "mine", namespace="", cache=True)
+    assert way == (f"To unlock `embed` and `filter-qa`, {CACHE_OF_ITS_OWN} To unlock `index`, give the experiment "
+                   "collections of its own (`weaviate.namespace`).")
+
+
+def test_when_it_cant_be_told_the_note_claims_no_more(services, ui_configs, study):
+    way = locked_note(services, ui_configs, study, record="{half")
+    assert way == (f"{STUDY_DATA_WAY} `retrieve` stays locked while that can't be told; with a vector cache of its own "
+                   "(`embedding.cache_dir`) there is nothing to tell.")
+
+
+# --------------------------------------------------------------------------------------
+# The config of `chunkeval ui` counts for a new experiment's name
+# --------------------------------------------------------------------------------------
+
+def test_a_new_experiment_cant_take_the_name_of_the_config_of_chunkeval_ui(services, ui_configs, tmp_path):
+    raw = yaml.safe_load((ui_configs.configs_dir / "default.yaml").read_text(encoding="utf-8"))
+    raw["run_id"] = "thesis-run"
+    (tmp_path / "mine.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    services.default_config = tmp_path / "mine.yaml"
+    cfg = ui_configs.load()
+    refuse(cfg)
+    at = open_page(services)
+    at.selectbox(key="experiment").set_value("default.yaml").run()
+    submit(at, "parse", "thesis-run")
+    assert not at.exception, at.exception
+    assert any("mine.yaml has the run_id thesis-run already" in e.value for e in at.error)
+    assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"]

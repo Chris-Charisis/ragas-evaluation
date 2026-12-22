@@ -10,13 +10,15 @@ src/chunkeval/
 ├── status.py           `chunkeval status`: which stages are missing, partial, up to date, stale or unknown; reads only
 ├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
+│   ├── setup.py        the Setup screen's fields, what they make of a config, the data folder rule and the save; never imports streamlit
+│   ├── setup_page.py   the Setup screen: draws only
 │   ├── run_page.py     the Run screen: draws only
 │   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
 │   ├── results_page.py the Results screen: draws only
-│   ├── selector.py     the experiment selector of both screens
+│   ├── selector.py     the experiment selector of the screens
 │   ├── system.py       the system check (Weaviate and its start, Ollama, GPU, keys): read-only, never imports streamlit, weaviate, torch or ragas
 │   ├── system_panel.py the system check in the sidebar: draws only
-│   └── runner.py       launching and stopping stages, what is running, the launch records, new experiments, when a paid `eval` may start; never imports streamlit or ragas
+│   └── runner.py       launching and stopping stages, what is running, the launch records, the locked stages, new experiments, when a paid `eval` may start; never imports streamlit or ragas
 ├── core/               shared by every stage, no pipeline logic
 │   ├── schema.py       pydantic models of configs/*.yaml (`Config`) and REPO_ROOT
 │   ├── config.py       load_config (with `extends`) / save_config (guarded), secrets from .env (`load_secrets`; `read_secrets` without touching the environment, for the UI), collection_name
@@ -246,7 +248,7 @@ A config can start with `extends: <file>` (relative to its own folder) and hold 
 - a list or a value replaces the base's;
 - `null` removes the key, so the field's default applies (`title_overrides: null`), or leaves an entry out (`reports: null` under `paths.corpora`).
 
-A base can extend another one. `runs/<run_id>/config.yaml` holds the merged result.
+A base can extend another one. `runs/<run_id>/config.yaml` holds the merged result. The UI's [Setup screen](ui.md#the-setup-screen) writes such files, extending `default.yaml`, from a form.
 
 **What two configs share:**
 
@@ -258,6 +260,8 @@ A base can extend another one. `runs/<run_id>/config.yaml` holds the merged resu
 | Answer and judge caches | `paths.llm_cache_dir` (`data/llm_cache/`) | every config: a call is keyed by everything that decides it, so a hit is always the same call |
 | Retrieval files, answers, Ragas table, reports | `runs/<run_id>/` | one run |
 | Prompts | `prompts.*` | every config pointing at the file; the records hold its text's hash, not its path |
+
+One exception to the refusals: `retrieve` makes cached query vectors anew, without asking, when the query settings or the questions differ from those they were made with. The UI [locks it](ui.md#the-finished-study-is-read-only) where that would replace the finished study's.
 
 A data dir other than `data/` without `{namespace}` in the template is refused when the config loads: its `index --recreate` would replace the collections of `data/`. `weaviate.namespace: ""` shares them on purpose.
 

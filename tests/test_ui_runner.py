@@ -1,7 +1,8 @@
 """ui/runner.py — what the Run screen does, without Streamlit: the argv of each option, which options get a widget,
 starting a stage in a process of its own (a real child, a small Python stand-in for the stage), Stop, the busy rule,
 what log to show, an estimate told from a finished run, when an estimate is current and what a paid `eval` needs to
-start (item 2.2), the config of a new experiment and the status subprocess.
+start (item 2.2), the lock on the stages that would write into the finished study's data, the refusal of another
+config's command, the config of a new experiment and the status subprocess.
 
 All offline, under tmp_path: the configs folder, runs and data are temp dirs (`ui_configs`), and nothing signals a
 process but the stand-in child the test started itself.
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -23,6 +25,10 @@ from chunkeval import cli, status
 from chunkeval.core import config, lock, progress
 from chunkeval.core.lock import stage_lock
 from chunkeval.core.schema import REPO_ROOT
+from chunkeval.core.store import write_jsonl
+from chunkeval.corpus.embedding import load_specs
+from chunkeval.evaluation import retrieval
+from chunkeval.qa.generation import EvidenceSpan, QAPair
 from chunkeval.ui import runner
 from chunkeval.ui.runner import Registry
 
@@ -1154,6 +1160,464 @@ def test_a_config_that_fails_validation_is_removed(ui_configs, tmp_path):
         make(ui_configs, "own-data", True, tmp_path)
     assert not (ui_configs.configs_dir / "own-data.yaml").exists()
     assert make(ui_configs, "same-data", False, tmp_path).exists()   # without the checkbox it is valid
+
+
+def test_the_name_of_the_finished_studys_run_is_refused(ui_configs, tmp_path):
+    ui_configs.write()                                        # no config has that run_id here: the name alone
+    for own in (True, False):
+        with pytest.raises(runner.ExperimentError, match="run_id of the finished study"):
+            make(ui_configs, runner.READ_ONLY_RUNS[0], own, tmp_path)
+    assert not (ui_configs.configs_dir / f"{runner.READ_ONLY_RUNS[0]}.yaml").exists()
+
+
+@pytest.mark.parametrize("name", ["corpora", "parsed", "chunks", "embeddings", "qa", "llm_cache"])
+def test_a_folder_of_the_data_layout_is_refused_as_an_own_data_folder(ui_configs, tmp_path, name):
+    ui_configs.write()
+    with pytest.raises(runner.ExperimentError, match="data/'s own layout"):
+        make(ui_configs, name, True, tmp_path)
+    assert not (ui_configs.configs_dir / f"{name}.yaml").exists()
+    assert make(ui_configs, name, False, tmp_path).exists()             # without a data folder it is only a name
+
+
+def set_data_dir(ui_configs, config_name, data_dir, namespace=None):
+    path = ui_configs.configs_dir / f"{config_name}.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["paths"]["data_dir"] = data_dir
+    if namespace is not None:
+        raw["weaviate"]["namespace"] = namespace
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+
+@pytest.mark.parametrize("data_dir, namespace, name", [
+    ("data/a.b", None, "a-b"),                    # both give a_b
+    ("data/thesis", None, "Thesis"),              # Weaviate capitalises the first letter
+    ("data/elsewhere", "theses", "theses"),       # a namespace written out
+])
+def test_a_name_whose_collections_another_data_folder_has_is_refused(ui_configs, tmp_path, data_dir, namespace, name):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    set_data_dir(ui_configs, "other", data_dir, namespace)
+    with pytest.raises(runner.ExperimentError, match="other.yaml has another data folder whose Weaviate collections"):
+        make(ui_configs, name, True, tmp_path)
+    assert not (ui_configs.configs_dir / f"{name}.yaml").exists()
+    assert make(ui_configs, name, False, tmp_path).exists()             # it shares the base's folder and collections
+
+
+def test_the_collections_of_a_config_that_does_not_load_count_too(ui_configs, tmp_path):
+    ui_configs.write()
+    (ui_configs.configs_dir / "broken.yaml").write_text("run_id: x\nnot_a_setting: 1\npaths: {data_dir: data/a.b}\n",
+                                                        encoding="utf-8")
+    with pytest.raises(runner.ExperimentError, match="broken.yaml has another data folder"):
+        make(ui_configs, "a-b", True, tmp_path)
+
+
+@pytest.mark.parametrize("data_dir", ["data/a-b", "data/x/../a-b", "data/a-b/inner"])
+def test_a_data_folder_another_config_uses_is_not_its_own_also_before_anything_is_in_it(ui_configs, tmp_path,
+                                                                                      data_dir):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    set_data_dir(ui_configs, "other", data_dir)
+    with pytest.raises(runner.ExperimentError, match="other.yaml uses data/a-b already"):
+        make(ui_configs, "a-b", True, tmp_path)
+    assert not (ui_configs.configs_dir / "a-b.yaml").exists()
+    assert make(ui_configs, "a-b", False, tmp_path).exists()             # without a data folder it is only a name
+
+
+def edit_config(ui_configs, name, change):
+    path = ui_configs.configs_dir / f"{name}.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    change(raw)
+    path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+
+def test_a_data_folder_another_config_keeps_its_vectors_in_is_not_its_own(ui_configs, tmp_path):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    edit_config(ui_configs, "other", lambda raw: raw["embedding"].update(cache_dir="data/a-b/embeddings"))
+    with pytest.raises(runner.ExperimentError, match="other.yaml uses data/a-b already"):
+        make(ui_configs, "a-b", True, tmp_path)
+
+
+def test_the_base_counts_wherever_it_is(ui_configs, tmp_path):
+    """A `--config` of `chunkeval ui` outside configs/."""
+    ui_configs.write()
+    base = tmp_path / "elsewhere.yaml"
+    base.write_text((ui_configs.configs_dir / "default.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    raw = yaml.safe_load(base.read_text(encoding="utf-8"))
+    raw["paths"]["data_dir"] = "data/a-b"
+    base.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(runner.ExperimentError, match="elsewhere.yaml uses data/a-b already"):
+        runner.new_experiment(ui_configs.configs_dir, base, config.load_config(base), "a-b", True,
+                              tmp_path / "data_root")
+
+
+def test_a_data_folder_of_its_own_comes_with_vectors_and_collections_of_its_own(ui_configs, tmp_path):
+    ui_configs.write()
+    edit_config(ui_configs, "default", lambda raw: (raw["embedding"].update(cache_dir="data/base/vectors"),
+                                                    raw["weaviate"].update(namespace="shared")))
+    cfg = config.load_config(make(ui_configs, "own-one", True, tmp_path))
+    assert cfg.embedding_cache_dir == REPO_ROOT / "data" / "own-one" / "embeddings"
+    assert cfg.collection_namespace == "own_one"
+    shared = config.load_config(make(ui_configs, "same-data", False, tmp_path))
+    assert shared.embedding_cache_dir == REPO_ROOT / "data" / "base" / "vectors"
+    assert shared.collection_namespace == "shared"
+
+
+def collections_of(ui_configs, name, data_dir, *corpora):
+    """The config `name` with these collections of documents (no body rules) on `data_dir`."""
+    def change(raw):
+        raw["paths"].update(data_dir=data_dir, corpora={c: str(ui_configs.tmp_path / c) for c in corpora})
+        raw["parsing"]["body"] = {}
+    edit_config(ui_configs, name, change)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_a_collection_name_another_config_has_is_refused(ui_configs, tmp_path, broken):
+    """`size` with `hard_papers` and `size_hard` with `papers` give the same names from two namespaces."""
+    ui_configs.write()
+    collections_of(ui_configs, "default", str(tmp_path / "data" / "default"), "hard_papers")
+    ui_configs.write("other", run_id="exp-b")
+    collections_of(ui_configs, "other", "data/size_hard", "papers")
+    if broken:
+        edit_config(ui_configs, "other", lambda raw: raw.update(not_a_setting=1))
+    with pytest.raises(runner.ExperimentError, match="other.yaml has another data folder whose Weaviate collections"):
+        make(ui_configs, "size", True, tmp_path)
+    assert not (ui_configs.configs_dir / "size.yaml").exists()
+    assert make(ui_configs, "sizes", True, tmp_path).exists()
+
+
+def test_capitals_dont_make_another_collection_name_and_names_that_only_start_alike_are_fine(ui_configs, tmp_path):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    set_data_dir(ui_configs, "other", "data/size512")
+    with pytest.raises(runner.ExperimentError, match="other.yaml has another data folder whose Weaviate collections"):
+        make(ui_configs, "SIZE512", True, tmp_path)
+    assert make(ui_configs, "size512-v2", True, tmp_path).exists()
+    assert make(ui_configs, "size", True, tmp_path).exists()
+    # The namespace alone counts too: collections of a corpus its config no longer lists may still be there.
+    collections_of(ui_configs, "other", "data/thesis2", "left_over")
+    with pytest.raises(runner.ExperimentError, match="other.yaml has another data folder whose Weaviate collections"):
+        make(ui_configs, "THESIS2", True, tmp_path)
+
+
+class FullDisk:
+    """A file whose write fails, as when the disk is full."""
+
+    def __init__(self, file):
+        self.file = file
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.file.close()
+
+    def write(self, text):
+        raise OSError(28, "No space left on device")
+
+
+def test_a_config_that_cant_be_written_is_removed(ui_configs, tmp_path, monkeypatch):
+    ui_configs.write()
+    monkeypatch.setattr(runner, "open", lambda *args, **kwargs: FullDisk(open(*args, **kwargs)), raising=False)
+    with pytest.raises(runner.ExperimentError, match="couldn't be written, so it was removed: .*No space left"):
+        make(ui_configs, "half", True, tmp_path)
+    assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"]
+
+
+def test_a_failed_write_leaves_a_file_that_was_there_alone(ui_configs, monkeypatch):
+    target = ui_configs.configs_dir / "mine.yaml"
+    target.write_text("kept\n", encoding="utf-8")
+    monkeypatch.setattr(runner, "open", lambda *args, **kwargs: FullDisk(open(*args, **kwargs)), raising=False)
+    with pytest.raises(runner.ExperimentError, match="exists already"):
+        runner.write_experiment(target, "new")
+    assert target.read_text(encoding="utf-8") == "kept\n"
+
+
+def test_a_file_that_cant_be_made_says_why(ui_configs):
+    with pytest.raises(runner.ExperimentError, match="can't be made: .*File name too long"):
+        runner.write_experiment(ui_configs.configs_dir / f"{'a' * 300}.yaml", "new")
+    assert list(ui_configs.configs_dir.iterdir()) == []
+
+
+# --------------------------------------------------------------------------------------
+# The lock on the stages that would write into the finished study's data
+# --------------------------------------------------------------------------------------
+
+LOCKED = ["parse", "chunk", "embed", "index", "gen-qa", "filter-qa"]
+
+
+@pytest.mark.parametrize("name, own_data, why", [
+    ("thesis", True, "mine.yaml uses data/thesis already"),
+    ("THESIS", True, "mine.yaml has another data folder whose Weaviate collections"),
+    ("thesis-run", True, "mine.yaml has the run_id thesis-run already"),
+    ("thesis-run", False, "mine.yaml has the run_id thesis-run already"),
+])
+def test_the_config_of_chunkeval_ui_counts_wherever_it_is(ui_configs, tmp_path, name, own_data, why):
+    """The selector lists it, so a new experiment must not take its name, folder or collections."""
+    mine = outside_config(ui_configs, tmp_path)
+    cfg = ui_configs.load()
+    with pytest.raises(runner.ExperimentError, match=why):
+        runner.new_experiment(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml", cfg, name, own_data,
+                              tmp_path / "data_root", extra=mine)
+    assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"]
+
+
+def outside_config(ui_configs, tmp_path) -> Path:
+    """A config outside configs/, run `thesis-run` on data/thesis (nothing in it yet), and default.yaml to start from."""
+    ui_configs.write()
+    raw = yaml.safe_load((ui_configs.configs_dir / "default.yaml").read_text(encoding="utf-8"))
+    raw["run_id"] = "thesis-run"
+    raw["paths"]["data_dir"] = "data/thesis"
+    path = tmp_path / "mine.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def study(tmp_path, monkeypatch) -> Path:
+    """The finished study's data folder, as these tests know it: a temp path."""
+    folder = tmp_path / "study_data"
+    monkeypatch.setattr(runner, "STUDY_DATA_DIR", folder)
+    return folder
+
+
+def locked_stages(cfg) -> list[str]:
+    return [stage for stage in runner.stages_shown() if runner.locked_reason(cfg, stage)]
+
+
+def test_the_studys_data_folder_is_the_repos_data_folder(tmp_path):
+    assert runner.STUDY_DATA_DIR == REPO_ROOT / "data"
+    cfg = config.load_config(REPO_ROOT / "configs" / "default.yaml")
+    assert locked_stages(cfg) == []                    # the finished study itself is read-only, not locked
+    cfg.run_id = "another"
+    cfg.embedding.cache_dir = tmp_path / "vectors"      # else `retrieve`'s check reads the study's files, if there are any
+    assert locked_stages(cfg) == LOCKED
+
+
+def test_the_stages_that_write_into_the_studys_data_folder_are_locked(ui_configs, study):
+    ui_configs.write()
+    cfg = ui_configs.load()
+    assert locked_stages(cfg) == []                                                     # a folder of its own
+    cfg.paths.data_dir = study
+    assert locked_stages(cfg) == LOCKED
+    assert all("data folder is the finished study's" in runner.locked_reason(cfg, s) for s in LOCKED)
+    cfg.run_id = runner.READ_ONLY_RUNS[0]                                # read-only already: it has no buttons
+    assert locked_stages(cfg) == []
+
+
+def test_the_same_folder_written_differently_is_locked_too(ui_configs, study, tmp_path):
+    ui_configs.write()
+    cfg = ui_configs.load()
+    cfg.paths.data_dir = study / ".." / study.name
+    assert locked_stages(cfg) == LOCKED
+    study.mkdir()
+    (tmp_path / "link").symlink_to(study)
+    cfg.paths.data_dir = tmp_path / "link"
+    assert locked_stages(cfg) == LOCKED
+    cfg.paths.data_dir = study / "size512"                                # a folder under it is its own
+    assert locked_stages(cfg) == []
+
+
+def test_the_studys_vector_cache_locks_what_writes_vectors(ui_configs, study):
+    ui_configs.write()
+    cfg = ui_configs.load()
+    cfg.embedding.cache_dir = study / "embeddings"
+    assert locked_stages(cfg) == ["embed", "filter-qa"]
+    cfg.embedding.cache_dir = study / ".." / study.name / "embeddings"
+    assert locked_stages(cfg) == ["embed", "filter-qa"]
+
+
+def test_an_empty_namespace_locks_index(ui_configs, study):
+    """Its collections would be the finished study's, whatever its data folder is."""
+    ui_configs.write()
+    cfg = ui_configs.load()
+    cfg.weaviate.namespace = ""
+    assert locked_stages(cfg) == ["index"]
+
+
+@pytest.mark.parametrize("stage", LOCKED)
+def test_launch_refuses_a_locked_stage_and_writes_and_starts_nothing(ui_configs, registry, stand_in, study, stage):
+    path = ui_configs.write()
+    set_data_dir(ui_configs, "default", str(study))
+    cfg = ui_configs.load()
+    argv = runner.build_argv(stage, path, {}, stand_in)
+    with pytest.raises(runner.StageLocked, match=f"stage {stage} is locked for run exp-a: .*finished study's"):
+        runner.launch(cfg, stage, argv, {}, registry)
+    assert not ui_configs.runs_dir.exists() and not study.exists() and registry.alive() == []
+
+
+def test_the_later_stages_still_start_on_the_studys_data_folder(ui_configs, registry, stand_in, study):
+    ui_configs.write()
+    set_data_dir(ui_configs, "default", str(study))
+    for stage in ("audit", "retrieve", "answer", "report"):
+        _, launched = start(ui_configs, registry, stand_in, stage)
+        assert launched.process.wait(timeout=30) == 0
+
+
+def study_questions(corpus, texts=("What is A?",)) -> list[QAPair]:
+    return [QAPair(f"{corpus}:{i}", "d", corpus, str(i), text, "A.", "factoid", [EvidenceSpan(0, 1, "A", "exact")])
+            for i, text in enumerate(texts)]
+
+
+def cache_entry(study, embedder, corpus, pairs=None, settings=None) -> Path:
+    """The study's cached question vectors of `embedder` for `corpus`, recorded as `retrieval` records them: by
+    default for the corpus's `study_questions` and with default.yaml's query settings."""
+    spec = load_specs(config.load_config(REPO_ROOT / "configs" / "default.yaml"))[embedder]
+    path = study / "embeddings" / "queries" / embedder / f"{corpus}.npy"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"vectors")
+    path.with_suffix(".json").write_text(json.dumps(
+        {"settings": settings or retrieval.query_settings(spec),
+         "questions_sha256": retrieval.questions_sha256(pairs or study_questions(corpus))}), encoding="utf-8")
+    return path
+
+
+def study_cache(ui_configs, study, settings=None, questions=("What is A?",), **change):
+    """default.yaml on the study's data folder, with a question of `papers` and the study's cached question vectors of
+    bge_m3 for it (with `settings` or other `questions` in the record)."""
+    ui_configs.write()
+    set_data_dir(ui_configs, "default", str(study))
+    if change:
+        edit_config(ui_configs, "default", lambda raw: raw["embedding"]["models"]["bge_m3"].update(change))
+    cfg = ui_configs.load()
+    write_jsonl(study / "qa" / "filtered.jsonl", [asdict(qa) for qa in study_questions("papers")])
+    path = cache_entry(study, "bge_m3", "papers", study_questions("papers", questions), settings)
+    assert retrieval.query_cache_path(cfg, "bge_m3", "papers") == path           # the file the stage would write
+    return cfg, path
+
+
+def test_retrieve_stays_open_on_the_studys_data_with_the_studys_query_settings(ui_configs, study):
+    cfg, _ = study_cache(ui_configs, study)
+    cfg.retrieval.mode, cfg.retrieval.top_k = "hybrid", 3
+    assert runner.locked_reason(cfg, "retrieve") is None
+
+
+def test_retrieve_is_locked_when_it_would_replace_the_studys_question_vectors(ui_configs, study):
+    cfg, path = study_cache(ui_configs, study, query_prompt="Find: ")
+    reason = runner.locked_reason(cfg, "retrieve")
+    assert reason == "it would replace the finished study's cached question vectors (`data/embeddings/queries/`)"
+    cfg.run_id = runner.READ_ONLY_RUNS[0]
+    assert runner.locked_reason(cfg, "retrieve") is None
+
+
+def test_other_questions_would_replace_them_too(ui_configs, study):
+    cfg, _ = study_cache(ui_configs, study, questions=("What is B?",))
+    assert "would replace" in runner.locked_reason(cfg, "retrieve")
+
+
+def test_a_data_folder_of_its_own_with_the_studys_vector_cache_is_locked_too(ui_configs, study, tmp_path):
+    cfg, _ = study_cache(ui_configs, study, settings={"model_id": "another"})
+    cfg.paths.data_dir, cfg.embedding.cache_dir = tmp_path / "mine", study / "embeddings"
+    write_jsonl(cfg.paths.data_dir / "qa" / "filtered.jsonl",
+                [asdict(QAPair("d:0", "d", "papers", "0", "Mine?", "A.", "factoid"))])
+    assert "would replace" in runner.locked_reason(cfg, "retrieve")
+    cfg.embedding.cache_dir = None                                  # its own cache: nothing of the study's
+    assert runner.locked_reason(cfg, "retrieve") is None
+
+
+@pytest.mark.parametrize("used", [True, False])
+def test_every_embedder_of_the_config_counts_not_only_the_primary(ui_configs, study, used):
+    """The screen's option can choose any, also one that isn't in retrieval.embedders."""
+    study_cache(ui_configs, study)
+    cache_entry(study, "qwen3_06b", "papers")
+    assert runner.locked_reason(ui_configs.load(), "retrieve") is None
+
+    def change(raw):
+        raw["embedding"]["models"]["qwen3_06b"]["query_prompt"] = "Find: "
+        if not used:
+            raw["retrieval"]["embedders"] = ["bge_m3"]
+    edit_config(ui_configs, "default", change)
+    assert runner.locked_reason(ui_configs.load(), "retrieve") == runner.REPLACES_QUERIES
+
+
+def test_every_collection_counts_not_only_the_first(ui_configs, study):
+    cfg, _ = study_cache(ui_configs, study)
+    assert list(cfg.paths.corpora)[0] == "papers"
+    write_jsonl(study / "qa" / "filtered.jsonl",
+                [asdict(qa) for corpus in ("papers", "reports") for qa in study_questions(corpus)])
+    cache_entry(study, "bge_m3", "reports")
+    assert runner.locked_reason(cfg, "retrieve") is None
+    cache_entry(study, "bge_m3", "reports", study_questions("reports", ("Another?",)))
+    assert runner.locked_reason(cfg, "retrieve") == runner.REPLACES_QUERIES
+
+
+def test_a_cached_collection_without_questions_is_not_in_the_way(ui_configs, study):
+    """The stage encodes nothing for it, so its file stays."""
+    cfg, _ = study_cache(ui_configs, study)                              # questions of papers only
+    cache_entry(study, "bge_m3", "reports", settings={"model_id": "another"})
+    assert runner.locked_reason(cfg, "retrieve") is None
+
+
+@pytest.mark.parametrize("missing", [".npy", ".json"])
+def test_half_a_cached_entry_of_the_study_would_be_replaced(ui_configs, study, missing):
+    cfg, path = study_cache(ui_configs, study)
+    path.with_suffix(missing).unlink()
+    assert "would replace" in runner.locked_reason(cfg, "retrieve")
+
+
+def test_retrieve_is_open_when_there_is_nothing_of_the_studys_to_replace(ui_configs, study):
+    cfg, path = study_cache(ui_configs, study, settings={"model_id": "another"})
+    (study / "qa" / "filtered.jsonl").rename(study / "qa" / "away.jsonl")
+    assert runner.locked_reason(cfg, "retrieve") is None             # the stage fails before it writes
+    (study / "qa" / "away.jsonl").rename(study / "qa" / "filtered.jsonl")
+    path.unlink()
+    path.with_suffix(".json").unlink()
+    assert runner.locked_reason(cfg, "retrieve") is None             # it would add a file, not replace one
+
+
+@pytest.mark.parametrize("broken", ["record", "questions", "a list"])
+def test_retrieve_is_locked_when_it_cant_be_told(ui_configs, study, broken):
+    cfg, path = study_cache(ui_configs, study)
+    if broken == "questions":
+        (study / "qa" / "filtered.jsonl").write_text("not json\n", encoding="utf-8")
+    else:
+        path.with_suffix(".json").write_text("[1]" if broken == "a list" else "{half", encoding="utf-8")
+    assert runner.locked_reason(cfg, "retrieve").startswith("it can't be told whether it would replace")
+
+
+def test_launch_refuses_a_retrieve_that_would_replace_them(ui_configs, registry, stand_in, study):
+    cfg, path = study_cache(ui_configs, study, query_prompt="Find: ")
+    before = path.with_suffix(".json").read_bytes()
+    argv = runner.build_argv("retrieve", ui_configs.configs_dir / "default.yaml", {}, stand_in)
+    with pytest.raises(runner.StageLocked, match="stage retrieve is locked"):
+        runner.launch(cfg, "retrieve", argv, {}, registry)
+    assert not ui_configs.runs_dir.exists() and path.with_suffix(".json").read_bytes() == before
+
+
+def test_checking_retrieve_loads_no_torch_and_no_weaviate(ui_configs, study):
+    study_cache(ui_configs, study)
+    code = ("import sys; from pathlib import Path; from chunkeval.core import config; from chunkeval.ui import runner\n"
+            f"runner.STUDY_DATA_DIR = Path({str(study)!r})\n"
+            f"cfg = config.load_config({str(ui_configs.configs_dir / 'default.yaml')!r})\n"
+            "assert runner.locked_reason(cfg, 'retrieve') is None\n"
+            "print([m for m in ('torch', 'weaviate', 'sentence_transformers') if m in sys.modules])")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=REPO_ROOT)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+# --------------------------------------------------------------------------------------
+# One experiment's command
+# --------------------------------------------------------------------------------------
+
+def test_launch_refuses_the_command_of_another_config_and_writes_nothing(ui_configs, registry, stand_in, study):
+    """Two configs with one run_id share launch records; here the other's `parse` is locked and this one's isn't."""
+    ui_configs.write()
+    other = ui_configs.write("other")
+    set_data_dir(ui_configs, "other", str(study))
+    argv = runner.build_argv("parse", other, {}, stand_in)
+    for command in (argv, runner.accepted_argv({"argv": argv})):
+        with pytest.raises(runner.OtherConfig, match="other.yaml, which isn't the config of the experiment shown"):
+            runner.launch(ui_configs.load(), "parse", command, {}, registry)
+    assert not ui_configs.runs_dir.exists() and registry.alive() == []
+
+
+def test_an_argv_is_for_a_config_only_when_it_names_that_file(tmp_path):
+    shown = tmp_path / "a.yaml"
+    assert runner.config_of(["py", "parse", "--config", str(shown)], shown)
+    assert runner.config_of(["py", "parse", f"--config={shown}", "--limit", "2"], shown)
+    assert not runner.config_of(["py", "parse", "--config", str(tmp_path / "b.yaml")], shown)
+    assert not runner.config_of(["py", "parse"], shown)
 
 
 # --------------------------------------------------------------------------------------

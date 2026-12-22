@@ -1,15 +1,16 @@
 """The Streamlit entry point of `chunkeval ui`: page config, the navigation and, below it in the sidebar, the system
-check of every screen. Each screen is a module of its own (`run_page.py`, `results_page.py`); a later item adds its page
-to `pages` here.
+check of every screen. Each screen is a module of its own (`setup_page.py`, `run_page.py`, `results_page.py`); a later
+item adds its page to `pages` here.
 
 Run by `chunkeval ui` as `python -m streamlit run <this file> -- --config <file>`; not meant to be imported.
 """
 import streamlit as st
 
-from chunkeval.ui import results_page, run_page, system_panel
+from chunkeval.ui import results_page, run_page, setup_page, system_panel
 
 st.set_page_config(page_title="chunkeval", layout="wide")
-pages = [st.Page(run_page.page, title="Run", url_path="run", default=True),
+pages = [st.Page(setup_page.page, title="Setup", url_path="setup"),
+         st.Page(run_page.page, title="Run", url_path="run", default=True),
          st.Page(results_page.page, title="Results", url_path="results")]
 page = st.navigation(pages)
 # Before the page: the Run screen's first draw of an experiment waits for `chunkeval status` (seconds), and nobody

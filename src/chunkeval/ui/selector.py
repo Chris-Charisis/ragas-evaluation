@@ -1,12 +1,12 @@
-"""The experiment selector of the Run and Results screens: one choice for both, kept in the URL (`?config=<file>`), so
-a reload keeps it.
+"""The experiment selector of the Setup, Run and Results screens: one choice for all of them, kept in the URL
+(`?config=<file>`), so a reload keeps it.
 
 Streamlit drops a widget's state when a run doesn't draw it, and clears the query parameters on a page change, so the
 choice is also kept in a plain session key (KEPT), which the widget is set from when its own state is gone.
 
 Reads:  nothing (the experiments come from `runner.list_experiments`)
 Writes: nothing
-Used by: ui/run_page.py, ui/results_page.py; ui/system_panel.py reads the two keys
+Used by: ui/setup_page.py, ui/run_page.py, ui/results_page.py; ui/system_panel.py reads the two keys
 """
 from __future__ import annotations
 

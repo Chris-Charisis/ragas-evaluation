@@ -665,8 +665,8 @@ def checked_against(at):
     return next(c.value for c in at.sidebar.caption if c.value.startswith("Checked against"))
 
 
-def test_app_py_registers_both_pages_run_first(app):
-    assert [page["page_name"] for page in app._registered_pages.values()] == ["Run", "Results"]
+def test_app_py_registers_the_pages_and_starts_on_run(app):
+    assert [page["page_name"] for page in app._registered_pages.values()] == ["Setup", "Run", "Results"]
     assert [t.value for t in app.title] == ["Run"]
 
 

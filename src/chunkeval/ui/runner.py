@@ -1,5 +1,6 @@
 """What the Run screen does, without Streamlit: list the experiments, start a stage in a process of its own, stop
-it, say what is running and why a button is off, find the log to show, and write the config of a new experiment.
+it, say what is running, why a button is off and which stages are locked, find the log to show, and write the config
+of a new experiment (the parts of that the Setup screen uses too).
 
 Why a module of its own: everything here is testable with plain pytest (a real child process included), and
 `run_page.py` only draws. It never imports streamlit, and it never imports `chunkeval.evaluation.ragas_eval` (that
@@ -21,6 +22,14 @@ A stage started in a terminal and stopped from here is waited for the same way (
 Stop (`stop`) sends SIGINT, only SIGINT, to the pid in the lock's details after a fresh `lock.probe` says that pid
 still holds the lock, for this run. It never signals anything else.
 
+The finished study. A config with its `run_id` is read-only (`READ_ONLY_RUNS`). Another config can still write into
+its data folder, its vector cache or its Weaviate collections, so those stages are locked for it (`locked_reason`):
+the screen offers no button for them, and `launch` refuses them. `retrieve` writes there too, into the cached
+question vectors, and is locked only when it would replace the study's.
+
+One experiment's command. Configs can share a run_id, and with it the launch records, so `launch` refuses an argv
+whose `--config` isn't the config it was asked to start a stage of.
+
 The paid stage, `eval` (plan item 2.2). The CLI never asks before it pays: `ragas_eval.run` pays whenever its own
 estimate is under `ragas.max_cost_usd`. So the confirmation is the UI's, and `launch` enforces it: a real `eval` starts
 only when `current_estimate` says that the last `eval` is an `eval --dry-run` started from this screen, that nothing
@@ -32,13 +41,15 @@ or RAGAS_EVAL_VERSION, or a lost judge cache.
 
 Reads:  configs/*.yaml, runs/<run_id>/stages/<stage>.json (core/progress.py) and every other run's, the lock,
         runs/<run_id>/ragas/estimate.json, the stages' log files, `chunkeval status --json` (a subprocess:
-        `status.collect` loads torch)
+        `status.collect` loads torch), and, for a config on the finished study's vector cache, its questions
+        (qa/filtered.jsonl) and the records of the study's cached question vectors
 Writes: runs/<run_id>/ui/<stage>.console.log and <stage>.json (not for a read-only run), configs/<name>.yaml (a new
         experiment, never over an existing file)
-Used by: ui/run_page.py
+Used by: ui/run_page.py, ui/setup.py, ui/setup_page.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -50,17 +61,34 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from chunkeval import cli, status
 from chunkeval.core import config, lock, progress
-from chunkeval.core.schema import REPO_ROOT, Config
+from chunkeval.core.schema import REPO_ROOT, Config, template_fields, workspace_namespace
 from chunkeval.core.store import write_json
+from chunkeval.corpus import embedding
 
 # Runs the UI only reads: the finished study. No button of the Run screen starts, stops or changes anything for
 # them, and nothing is written under their folder (not even ui/). Decided by the user, 2026-12-19: `--accept-config`
 # would replace the finished study's config.yaml.
 READ_ONLY_RUNS = ("full_data-v1.0",)
+
+# The finished study's data folder. Other experiments may read it, but the stages that write into it are locked in the
+# UI for every config that uses it (`locked_reason`). Decided by the user, 2026-12-22. Tests replace it.
+STUDY_DATA_DIR = REPO_ROOT / "data"
+WRITES_DATA = ("parse", "chunk", "embed", "index", "gen-qa", "filter-qa")    # their output is in the data folder
+WRITES_VECTORS = ("embed", "filter-qa")                                      # these write vectors (embedding.cache_dir)
+# The folders data/ has itself: none of them can be an experiment's own data folder.
+DATA_LAYOUT = ("corpora", "parsed", "chunks", "embeddings", "qa", "llm_cache")
+# Why a stage is locked (`locked_reason`). The page says what to do about each.
+IN_STUDY_DATA = "the data folder is the finished study's (`data/`)"
+IN_STUDY_VECTORS = "the vectors would go into the finished study's (`data/embeddings/`)"
+IN_STUDY_COLLECTIONS = "with an empty `weaviate.namespace` the collections are the finished study's"
+_STUDY_QUERIES = "the finished study's cached question vectors (`data/embeddings/queries/`)"
+REPLACES_QUERIES = f"it would replace {_STUDY_QUERIES}"
+CANT_TELL_QUERIES = f"it can't be told whether it would replace {_STUDY_QUERIES}"     # then ": <error>"
 
 CONFIGS_DIR = REPO_ROOT / "configs"
 COMMAND = [sys.executable, "-m", "chunkeval.cli"]      # what a stage's argv starts with; tests replace it
@@ -108,6 +136,74 @@ def option_help(option: str) -> str:
     return cli.OPTIONS[option](argparse.ArgumentParser(add_help=False)).help or ""
 
 
+def _questions_sha256(pairs: list) -> str:
+    """`evaluation.retrieval.questions_sha256` (tests keep the two the same): that module loads weaviate, which
+    drawing a screen must not."""
+    key = [[qa.id, qa.doc_id, qa.question, [[e.start, e.end] for e in qa.evidence]] for qa in pairs]
+    return hashlib.sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _replaced_query_vectors(cfg: Config) -> str | None:
+    """Why `retrieve` under `cfg` would replace the finished study's cached question vectors, or None.
+
+    The stage writes <vector cache>/queries/<embedder>/<corpus>.npy and .json anew when they were made with other
+    settings or for other questions (`evaluation.retrieval.encode_questions`), and no guard asks first. Every
+    embedder of the config counts, not only retrieval.embedders: the screen can choose any. When it can't be told (a
+    record or the questions can't be read), that is a reason too."""
+    try:
+        found = []                                  # (embedder, corpus, the study's files that the stage would use)
+        for name in cfg.embedding.models:
+            for corpus in cfg.paths.corpora:
+                path = cfg.embedding_cache_dir / "queries" / name / f"{corpus}.npy"
+                study = STUDY_DATA_DIR / "embeddings" / "queries" / name / f"{corpus}.npy"
+                files = (path, path.with_suffix(".json"))
+                if path.resolve() == study.resolve() and any(f.exists() for f in files):
+                    found.append((name, corpus, files))
+        if not found:
+            return None                             # none of the study's files is in the way
+
+        from chunkeval.qa.filtering import filter_paths             # here: only this check needs the two
+        from chunkeval.qa.generation import load_pairs
+        path = filter_paths(cfg)["filtered"]
+        if not path.exists():
+            return None                             # `retrieve` fails before it writes anything
+        questions: dict[str, list] = {}
+        for qa in load_pairs(path):
+            questions.setdefault(qa.corpus, []).append(qa)
+        specs = embedding.load_specs(cfg)
+        for name, corpus, files in found:
+            if corpus not in questions:
+                continue                            # the stage encodes nothing for it
+            if not all(f.exists() for f in files):
+                return REPLACES_QUERIES
+            record = json.loads(files[1].read_text(encoding="utf-8"))
+            settings = {**specs[name].settings, "query_prompt": specs[name].query_prompt}   # retrieval.query_settings
+            if (record.get("settings") != settings
+                    or record.get("questions_sha256") != _questions_sha256(questions[corpus])):
+                return REPLACES_QUERIES
+    except Exception as e:
+        return f"{CANT_TELL_QUERIES}: {type(e).__name__}"
+    return None
+
+
+def locked_reason(cfg: Config, stage: str) -> str | None:
+    """Why the UI must not run `stage` under `cfg`, or None: it would write into the finished study's data folder,
+    vector cache or Weaviate collections. None too for a read-only run, which has no buttons anyway. Paths are compared
+    resolved, so another way of writing the folder, or a link to it, is the same folder."""
+    if cfg.run_id in READ_ONLY_RUNS:
+        return None
+    study = STUDY_DATA_DIR.resolve()
+    if stage in WRITES_DATA and cfg.paths.data_dir.resolve() == study:
+        return IN_STUDY_DATA
+    if stage in WRITES_VECTORS and cfg.embedding_cache_dir.resolve() == (STUDY_DATA_DIR / "embeddings").resolve():
+        return IN_STUDY_VECTORS
+    if stage == "index" and cfg.collection_namespace == "":
+        return IN_STUDY_COLLECTIONS
+    if stage == "retrieve":
+        return _replaced_query_vectors(cfg)
+    return None
+
+
 # --------------------------------------------------------------------------------------
 # The experiments: configs/*.yaml
 # --------------------------------------------------------------------------------------
@@ -128,14 +224,20 @@ def experiment_key(path: Path, configs_dir: Path) -> str:
     return path.name if path.parent == configs_dir else str(path)
 
 
-def list_experiments(configs_dir: Path, extra: Path | None = None) -> list[Experiment]:
-    """Every `*.yaml` of `configs_dir`, by file name, plus `extra` (the `--config` of `chunkeval ui`) when it is
-    somewhere else. A config that fails to load keeps its error."""
+def _config_paths(configs_dir: Path, *extra: Path | None) -> list[Path]:
+    """Every `*.yaml` of `configs_dir`, by file name, plus each of `extra` that is somewhere else."""
     paths = sorted(configs_dir.glob("*.yaml"))
-    if extra is not None and extra not in paths:
-        paths.append(extra)
+    for path in extra:
+        if path is not None and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def list_experiments(configs_dir: Path, extra: Path | None = None) -> list[Experiment]:
+    """The configs the screens offer: every `*.yaml` of `configs_dir`, by file name, plus `extra` (the `--config` of
+    `chunkeval ui`) when it is somewhere else. A config that fails to load keeps its error."""
     found = []
-    for path in paths:
+    for path in _config_paths(configs_dir, extra):
         try:
             found.append(Experiment(experiment_key(path, configs_dir), path, config.load_config(path).run_id))
         except Exception as e:                      # a pydantic error, a YAML error, a missing file, a cycle
@@ -173,44 +275,154 @@ class ExperimentError(ValueError):
     """A new experiment that can't be made; the text says why."""
 
 
-def new_experiment(configs_dir: Path, base: Path, base_cfg: Config, name: str, own_data: bool,
-                   data_root: Path | None = None) -> Path:
-    """Write `configs_dir/<name>.yaml`: it extends `base`, has the run_id `name` and, with `own_data`, the data folder
-    `data/<name>`. Returns its path.
+def name_allowed(name: str) -> bool:
+    """Whether `name` can be an experiment's name at all (not whether it is taken)."""
+    return _NAME.fullmatch(name) is not None and name not in READ_ONLY_RUNS
 
-    Refused when the name is bad, or `configs/<name>.yaml`, `<runs_dir>/<name>`, a config with that run_id or (with
-    `own_data`) `data/<name>` exists. It never overwrites a file (it is opened for creation only), and a file that
-    doesn't pass `config.load_config` is removed again. `data_root` is where `data/<name>` is looked for (tests)."""
+
+def _collection_names(cfg: Config, corpora, methods, overlaps) -> set[str]:
+    """The Weaviate collections of these settings, in lower case: Weaviate refuses a name that differs from another
+    only in capitals. Of `cfg` only the namespace and the collection template are read."""
+    return {config.format_collection_name(cfg, c, m, o).lower() for c in corpora for m in methods for o in overlaps}
+
+
+@dataclass(frozen=True)
+class _Claims:
+    """What a config file uses, which a new experiment with a data folder of its own must not."""
+    folders: tuple[Path, ...]           # its data folder and its vector cache
+    namespace: str                      # of its Weaviate collections
+    collections: set[str]               # their names, in lower case
+
+
+def _claims_of(path: Path) -> _Claims | None:
+    """What a config file uses, also when it doesn't validate (then from its plain YAML, as far as that goes), or None
+    when not even its data folder can be had."""
+    try:
+        cfg = config.load_config(path)
+        return _Claims((cfg.paths.data_dir, cfg.embedding_cache_dir), cfg.collection_namespace,
+                       _collection_names(cfg, cfg.paths.corpora, cfg.chunking.methods, cfg.chunking.overlap))
+    except Exception:
+        try:
+            raw = config.read_config(path.resolve())
+            data_dir = REPO_ROOT / raw["paths"]["data_dir"]
+            namespace = (raw.get("weaviate") or {}).get("namespace")
+            if namespace is None:
+                namespace = workspace_namespace(data_dir)
+        except Exception:
+            return None
+        folders, names = [data_dir], set()
+        try:
+            folders.append(REPO_ROOT / raw["embedding"]["cache_dir"])
+        except Exception:                   # not set (the usual case): the cache is in the data folder
+            pass
+        try:
+            view = SimpleNamespace(collection_namespace=namespace,
+                                   weaviate=SimpleNamespace(collection_template=raw["weaviate"]["collection_template"]))
+            names = _collection_names(view, raw["paths"]["corpora"], raw["chunking"]["methods"],
+                                      raw["chunking"]["overlap"])
+        except Exception:
+            pass
+        return _Claims(tuple(folders), namespace, names)
+
+
+def check_new_name(configs_dir: Path, cfg: Config, name: str, own_data: bool, data_root: Path | None = None,
+                   base: Path | None = None, extra: Path | None = None) -> Path:
+    """The file a new experiment `name` would be, `configs_dir/<name>.yaml`; raises ExperimentError when the name
+    can't be used. Writes nothing. `cfg`: the new experiment's config, or the one it is made from (its runs folder,
+    collections of documents, chunking and collection template). `own_data`: the experiment gets the data folder
+    `data/<name>`; `data_root` is where that folder is looked for (tests). The configs it is checked against are those
+    the screens list (`list_experiments`: `configs_dir` and `extra`, the `--config` of `chunkeval ui`) and `base`, the
+    one it is made from, wherever they are.
+
+    Refused: a bad name; a read-only run's; a config file, a run folder or a config's run_id of that name. With
+    `own_data` also, so that the folder is its own: a folder of data/'s own layout, an existing data folder, and a
+    config that uses data/<name> (as data folder or vector cache) before anything is in it; and Weaviate collections
+    that another config has: the same namespace (`a-b` and `a.b` both give `a_b`) or one same collection name
+    (`size` with a collection `hard_papers`, `size_hard` with `papers`), capitals aside."""
     if not _NAME.fullmatch(name):
         raise ExperimentError(f"the name {name!r} isn't allowed: it {NAME_RULE}")
+    if name in READ_ONLY_RUNS:
+        raise ExperimentError(f"{name} is the run_id of the finished study")
     target = configs_dir / f"{name}.yaml"
     if target.exists():
         raise ExperimentError(f"{config.shown_path(target)} exists already")
-    run_folder = base_cfg.paths.runs_dir / name
+    run_folder = cfg.paths.runs_dir / name
     if run_folder.exists():
         raise ExperimentError(f"the run folder {config.shown_path(run_folder)} exists already")
-    for path in sorted(configs_dir.glob("*.yaml")):
+    others = _config_paths(configs_dir, extra, base)
+    for path in others:
         if _run_id_of(path) == name:
             raise ExperimentError(f"{config.shown_path(path)} has the run_id {name} already")
+    if not own_data:
+        return target
+    if name in DATA_LAYOUT:
+        raise ExperimentError(f"data/{name} is a folder of data/'s own layout, so it can't be an experiment's data "
+                              "folder")
     data_folder = (data_root or REPO_ROOT / "data") / name
-    if own_data and data_folder.exists():
+    if data_folder.exists():
         raise ExperimentError(f"the data folder {config.shown_path(data_folder)} exists already")
 
+    mine = cfg.model_copy(deep=True)                        # as the new experiment has it
+    mine.paths.data_dir, mine.weaviate.namespace = REPO_ROOT / "data" / name, None
+    own_dir = mine.paths.data_dir.resolve()
+    names = _collection_names(mine, mine.paths.corpora, mine.chunking.methods, mine.chunking.overlap)
+    namespaced = "namespace" in template_fields(mine.weaviate.collection_template)
+    for path in others:
+        other = _claims_of(path)
+        if other is None:
+            continue
+        if any(folder.resolve().is_relative_to(own_dir) for folder in other.folders):
+            raise ExperimentError(f"{config.shown_path(path)} uses data/{name} already, so it wouldn't be a data "
+                                  "folder of its own: choose another name")
+        # Without {namespace} in the template the new config doesn't pass the checks, so it has no collections.
+        if namespaced and (other.namespace.lower() == mine.collection_namespace.lower() or names & other.collections):
+            raise ExperimentError(f"{config.shown_path(path)} has another data folder whose Weaviate collections "
+                                  f"would have the same names as those of data/{name}: choose another name")
+    return target
+
+
+def write_experiment(target: Path, text: str) -> Path:
+    """Write a new config and check it. It never overwrites a file (it is opened for creation only), and a file that
+    can't be written in full or doesn't pass `config.load_config` is removed again."""
+    try:
+        f = open(target, "x", encoding="utf-8")            # "x": never over an existing file
+    except FileExistsError:
+        raise ExperimentError(f"{config.shown_path(target)} exists already") from None
+    except OSError as e:
+        raise ExperimentError(f"{config.shown_path(target)} can't be made: {e}") from e
+    try:                                                    # from here on the file is one this call made
+        try:
+            with f:
+                f.write(text)
+        except Exception as e:
+            raise ExperimentError(f"the new config couldn't be written, so it was removed: {e}") from e
+        try:
+            config.load_config(target)
+        except Exception as e:
+            raise ExperimentError(f"the new config doesn't pass the checks, so it was removed: {e}") from e
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def new_experiment(configs_dir: Path, base: Path, base_cfg: Config, name: str, own_data: bool,
+                   data_root: Path | None = None, extra: Path | None = None) -> Path:
+    """Write `configs_dir/<name>.yaml`: it extends `base`, has the run_id `name` and, with `own_data`, the data folder
+    `data/<name>`, with its own vectors and collections. Returns its path. Refused as `check_new_name` says; written as
+    `write_experiment` does. `data_root` is where `data/<name>` is looked for (tests); `extra` is the `--config` of
+    `chunkeval ui`."""
+    target = check_new_name(configs_dir, base_cfg, name, own_data, data_root, base, extra)
     extends = os.path.relpath(base, configs_dir)        # the file name, for a config in configs/
     text = f"# Made by the UI from {extends}.\nextends: {extends}\nrun_id: \"{name}\"\n"
     if own_data:
         text += f"paths:\n  data_dir: \"data/{name}\"\n"
-    try:
-        with open(target, "x", encoding="utf-8") as f:     # "x": never over an existing file
-            f.write(text)
-    except FileExistsError:
-        raise ExperimentError(f"{config.shown_path(target)} exists already") from None
-    try:
-        config.load_config(target)
-    except Exception as e:
-        target.unlink()
-        raise ExperimentError(f"the new config doesn't pass the checks, so it was removed: {e}") from e
-    return target
+        # Inherited, a vector cache or a namespace written out would still be the base's: null removes it.
+        if base_cfg.embedding.cache_dir is not None:
+            text += "embedding:\n  cache_dir: null\n"
+        if base_cfg.weaviate.namespace is not None:
+            text += "weaviate:\n  namespace: null\n"
+    return write_experiment(target, text)
 
 
 # --------------------------------------------------------------------------------------
@@ -352,8 +564,17 @@ class ReadOnlyRun(RuntimeError):
     """Something tried to start a stage of a read-only run."""
 
 
+class StageLocked(RuntimeError):
+    """Something tried to start a stage that would write into the finished study's data (`locked_reason`)."""
+
+
 class StageBusy(RuntimeError):
     """A stage can't start now: the busy rule (`activity`) says why."""
+
+
+class OtherConfig(StageBusy):
+    """The command is for another config than the one whose stage was to start. A `StageBusy`, so the page shows it
+    like one."""
 
 
 class EvalNotConfirmed(StageBusy):
@@ -403,6 +624,27 @@ def accepted_argv(record: dict[str, Any], stage: str | None = None) -> list[str]
     return [*argv, "--accept-config"]
 
 
+def config_of(argv: list[str], config_file: Path) -> bool:
+    """Whether `argv`'s `--config` is `config_file`."""
+    named = config_from_argv(argv)
+    return named is not None and named.resolve() == config_file.resolve()
+
+
+def _check_argv_config(cfg: Config, stage: str, argv: list[str]) -> None:
+    """Raises OtherConfig unless the config `argv` names says what `cfg` says: what was checked here (the lock, the
+    estimate) is `cfg`, and the process reads the file. An argv that names no file is left to the stage."""
+    named = config_from_argv(argv)
+    if named is None or not named.is_file():
+        return
+    try:
+        same = config.load_config(named).model_dump() == cfg.model_dump()
+    except Exception:
+        same = False
+    if not same:
+        raise OtherConfig(f"can't start {stage}: its command is for {config.shown_path(named)}, which isn't the "
+                          f"config of the experiment shown (run {cfg.run_id})")
+
+
 def ui_dir(cfg: Config) -> Path:
     return cfg.paths.runs_dir / cfg.run_id / "ui"
 
@@ -424,9 +666,10 @@ def launch(cfg: Config, stage: str, argv: list[str], options: dict[str, Any] | N
            registry: Registry, *, estimate_written: str | None = None) -> Launched:
     """Start `argv` in a session of its own, its output in the stage's console file, and write the launch record.
 
-    Raises ReadOnlyRun for a read-only run, StageBusy when the busy rule holds *now* (checked again here, under a
-    lock, not trusting what the page drew), both before anything is written, and OSError when the process can't
-    start. The process is in the registry before the record is written, so a record that can't be written
+    Raises, before anything is written: ReadOnlyRun for a read-only run, StageLocked for a locked stage
+    (`locked_reason`), OtherConfig (a `StageBusy`) when `argv` is for another config, and StageBusy when the busy rule
+    holds *now* (checked again here, under a lock, not trusting what the page drew). Raises OSError when the process
+    can't start. The process is in the registry before the record is written, so a record that can't be written
     (`Launched.record_error`) never leaves a running stage unwatched.
 
     A real `eval` (no `--dry-run` in `argv`) pays, so it is checked here as well, next to the busy rule and before
@@ -434,6 +677,10 @@ def launch(cfg: Config, stage: str, argv: list[str], options: dict[str, Any] | N
     one it gives and `estimate_written` is the `written` of the estimate the user was shown."""
     if cfg.run_id in READ_ONLY_RUNS:
         raise ReadOnlyRun(f"run {cfg.run_id} is read-only: the UI starts nothing for it")
+    locked = locked_reason(cfg, stage)
+    if locked:
+        raise StageLocked(f"stage {stage} is locked for run {cfg.run_id}: {locked}")
+    _check_argv_config(cfg, stage, argv)
     with _LAUNCH_GUARD:
         busy = activity(cfg, registry).reason
         if busy:
