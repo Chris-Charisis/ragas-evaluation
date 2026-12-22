@@ -2,10 +2,11 @@
 models the config uses, the GPU's memory, and which keys are set, never their values (plan item 2.3, docs/ui.md). It
 only draws; what it checks is in `system.py`, which has no Streamlit in it.
 
-Which config it checks against: the experiment selected on the Run screen (`st.session_state["experiment"]`, the key
-of its selector), else the one the page would show first (the `?config=` of the URL, the `--config` of `chunkeval ui`,
-`default.yaml`). A caption says which. When that config can't be loaded the panel says so and still shows the GPU and
-which keys are set; the lines that need the config say they can't be checked.
+Which config it checks against: the experiment selected on the Run or Results screen (the two keys of `selector.py`:
+the selector's own, else the kept one, since a page change drops the former), else the one the page would show first
+(the `?config=` of the URL, the `--config` of `chunkeval ui`, `default.yaml`). A caption says which. When that config
+can't be loaded the panel says so and still shows the GPU and which keys are set; the lines that need the config say
+they can't be checked.
 
 The panel is a fragment that reruns every REFRESH_SECONDS, plus a "Check again" button. A fragment can't call
 `st.sidebar` itself, so `app.py` calls `render` inside `with st.sidebar:`. The Run screen's 2 s fragment is another one.
@@ -25,7 +26,7 @@ import time
 import streamlit as st
 
 from chunkeval.core import config
-from chunkeval.ui import runner, system
+from chunkeval.ui import runner, selector, system
 
 REFRESH_SECONDS = 15
 ICONS = {system.OK: ":green[✓]", system.PROBLEM: ":orange[!]", system.DOWN: ":red[✗]", system.NOT_NEEDED: ":gray[–]"}
@@ -50,18 +51,17 @@ def render(svc: runner.Services, world: system.World) -> None:
 
 
 def _selected(svc: runner.Services) -> runner.Experiment | None:
-    """The experiment the panel checks against: the one selected on the Run screen, else the one it would show first."""
+    """The experiment the panel checks against: the one selected on a screen, else the one it would show first."""
     experiments = runner.list_experiments(svc.configs_dir, svc.default_config)
     if not experiments:
         return None
     by_key = {e.key: e for e in experiments}
-    # The panel is drawn before the page. The Run screen pops `switch_to` (a new experiment was just made) and
-    # sets `experiment` from it later in the same run, so it counts first; else the selector's own key.
-    chosen = st.session_state.get("switch_to")
-    if chosen not in by_key:
-        chosen = st.session_state.get("experiment")
-    if chosen in by_key:
-        return by_key[chosen]
+    # The panel is drawn before the page. The selector pops `switch_to` (a new experiment was just made) and sets
+    # its own key from it later in the same run, so it counts first; then that key; then the kept choice.
+    for key in ("switch_to", selector.KEY, selector.KEPT):
+        chosen = st.session_state.get(key)
+        if chosen in by_key:
+            return by_key[chosen]
     return experiments[runner.first_experiment(experiments, st.query_params.get("config"), svc.default_config)]
 
 

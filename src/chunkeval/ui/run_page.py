@@ -29,7 +29,7 @@ import streamlit as st
 from chunkeval import cli, status
 from chunkeval.core import config, progress
 from chunkeval.core.schema import Config
-from chunkeval.ui import runner
+from chunkeval.ui import runner, selector
 
 REFRESH_SECONDS = 2
 STATE_COLOR = {"up_to_date": "green", "partial": "orange", "stale": "red", "missing": "gray", "unknown": "violet"}
@@ -63,28 +63,12 @@ def render(svc: runner.Services) -> None:
     if not experiments:
         st.error(f"No config in {config.shown_path(svc.configs_dir)}.")
         return
-    experiment = _select(svc, experiments)
+    experiment = selector.select(svc, experiments)
     if experiment.error:
         st.error(f"{config.shown_path(experiment.path)} can't be loaded:")
         st.code(experiment.error, language=None, wrap_lines=True)
         return
     _live(svc, experiment)
-
-
-def _select(svc: runner.Services, experiments: list[runner.Experiment]) -> runner.Experiment:
-    """The experiment selector; the choice is kept in the URL (`?config=<file>`), so a reload keeps it."""
-    keys = [e.key for e in experiments]
-    switch = st.session_state.pop("switch_to", None)         # a new experiment was just made
-    if switch in keys:
-        st.session_state["experiment"] = switch
-    elif st.session_state.get("experiment") not in keys:
-        first = runner.first_experiment(experiments, st.query_params.get("config"), svc.default_config)
-        st.session_state["experiment"] = keys[first]
-    by_key = {e.key: e for e in experiments}
-    chosen = st.selectbox("Experiment", keys, key="experiment", format_func=lambda k: by_key[k].label)
-    if st.query_params.get("config") != chosen:
-        st.query_params["config"] = chosen
-    return by_key[chosen]
 
 
 # --------------------------------------------------------------------------------------

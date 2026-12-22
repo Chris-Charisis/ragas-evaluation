@@ -11,6 +11,9 @@ src/chunkeval/
 ├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
 │   ├── run_page.py     the Run screen: draws only
+│   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
+│   ├── results_page.py the Results screen: draws only
+│   ├── selector.py     the experiment selector of both screens
 │   ├── system.py       the system check (Weaviate and its start, Ollama, GPU, keys): read-only, never imports streamlit, weaviate, torch or ragas
 │   ├── system_panel.py the system check in the sidebar: draws only
 │   └── runner.py       launching and stopping stages, what is running, the launch records, new experiments, when a paid `eval` may start; never imports streamlit or ragas
