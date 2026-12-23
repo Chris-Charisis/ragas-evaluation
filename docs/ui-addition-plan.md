@@ -158,7 +158,7 @@ No paid call in any of this without asking first.
 Items 2.4 to 4.3 were built on a computer without the study's data and without the 16 GB GPU, on made-up data only. On the one that has them, in this order:
 
 1. **The finished study is untouched:** compare it with the backup, before anything else. The commands are in step 2 of [the build-item skill](../.claude/skills/build-item/SKILL.md) and end with `unchanged`.
-2. **The offline tests:** 11 of them were skipped for lack of data. Measure the time too: the ones in `README.md`, `CLAUDE.md`, [rerun.md](rerun.md) and [testing.md](testing.md) are out of date.
+2. **The offline tests:** 11 of them were skipped for lack of data. Measure the time too: the ones in `CLAUDE.md` and [testing.md](testing.md) are out of date.
 3. **Label the 50 questions** of `full_data-v1.0` ([how](ui.md#labelling-the-sample)), before browsing any question, since Browse shows the filter's decisions. The critic's threshold waits for these labels ([qa.md](qa.md#q-a-filtering-filter-qa)).
 4. **Each screen on the real study:** Run has no buttons for it; for another experiment that shares `data/`, only the stages that would write into it are locked; Questions shows every question with its passage; Results shows its report.
 5. **A copy of the real data:** on the Setup screen, make an experiment with a data folder of its own from the study. Its documents and generated questions are copied, its kept questions are not ([why](ui.md#what-a-new-data-folder-takes-over)).

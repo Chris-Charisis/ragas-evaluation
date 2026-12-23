@@ -11,6 +11,11 @@ the text. Then every question is retrieved against every chunker with two embedd
 local LLM. Retrieval is scored with exact span metrics and the answers with Ragas, and every comparison
 is paired by question, with bootstrap intervals.
 
+**The result:** section chunking came out best in both corpora: its top 5 chunks hold about 6 percentage points more of
+the evidence than those of the baseline, fixed-size windows without overlap. The differences are small, 3 to 7 points at
+best, and too small to rank the better setups (section, and the other two with overlap) against each other
+([details](docs/report.md)).
+
 It replaces the previous round's pipeline, `ragas_evaluation.py`, whose results are in
 `ragas_results_analysis_new.docx`. Both are kept locally as a reference and are not in the repository.
 
@@ -18,17 +23,20 @@ It replaces the previous round's pipeline, `ragas_evaluation.py`, whose results 
 
 ## Quick start
 
-Needs Linux, an NVIDIA GPU with 16 GB, Docker, [uv](https://docs.astral.sh/uv/) and Ollama with the
-project's models. Setting up a machine from scratch, step by step: [docs/rerun.md](docs/rerun.md).
+**New here? Follow [Getting started](docs/getting-started.md):** from an empty machine to a first report on your own PDFs,
+through the local web page.
+
+If the machine already has everything (Linux, an NVIDIA GPU with 16 GB, Docker, [uv](https://docs.astral.sh/uv/) and
+Ollama with the project's models):
 
 ```bash
 uv sync                            # installs the package and its dependencies (uv.lock)
 cp .env.example .env               # then fill in OPENAI_API_KEY and a new WEAVIATE_API_KEY
 docker compose up -d               # Weaviate
-uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # offline tests, ~45 s
+uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # offline tests
 uv run chunkeval --help            # the stages
 uv run chunkeval status            # which stages are up to date, stale or missing
-uv run --group ui chunkeval ui     # the local web page: run and stop the stages (docs/ui.md)
+uv run --group ui chunkeval ui     # the local web page (docs/ui.md)
 ```
 
 ## Stages
@@ -66,8 +74,6 @@ uv run chunkeval parse                                 # every corpus in the con
 uv run chunkeval gen-qa --config configs/other.yaml -v # another config, debug logging
 ```
 
-On a `data/` built before [the data folder's guard](docs/development.md#the-guard-on-the-data-folder), today's included, `parse`, `chunk` and `filter-qa` each refuse once until `--accept-config`. Pass it only with the config that built the data.
-
 `uv run python -m chunkeval.cli …` does the same without the console script. Both work from any directory, because `uv sync` installs the package (see [Development](docs/development.md#package-layout)).
 
 **Options:**
@@ -95,7 +101,9 @@ Every stage logs to the console and to `runs/<id>/logs/`, reports its progress t
 
 | File | Contents |
 |---|---|
-| [docs/rerun.md](docs/rerun.md) | Setting up a new machine and running the whole pipeline from scratch, step by step |
+| [docs/getting-started.md](docs/getting-started.md) | For new users: install, then a first experiment on your own PDFs in the UI |
+| [docs/ui.md](docs/ui.md) | The UI, screen by screen |
+| [docs/rerun.md](docs/rerun.md) | Repeating the study on another machine, or running it on a new corpus, from the command line |
 | [docs/setup.md](docs/setup.md) | Ollama (server settings, models, quantization, moving it to Docker) and Weaviate |
 | [docs/corpus.md](docs/corpus.md) | Parse, audit, chunk, embed, index; the full-corpus audit and what was decided |
 | [docs/qa.md](docs/qa.md) | Q-A generation and filtering, hand labelling |

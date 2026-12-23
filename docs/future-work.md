@@ -33,7 +33,7 @@ Not a stage (decided 2026-10-11). Run once by hand on 2026-10-21, in the trial t
 
 ## A stratified Ragas sample
 
-Not implemented (2026-10-12). When a corpus has more questions than `ragas.sample_per_corpus`, `eval` scores a seeded random subset (`ragas_sample`), so by chance it can over- or under-represent a document, a question type or the two-span pairs. A stratified draw would keep the question set's mix, e.g. proportionally per document and question type, while staying nested (a pilot is still the start of the full sample). It matters now: the full corpus has more questions than `ragas.sample_per_corpus` (500) in both corpora. The alternative is to score every question: about $0.04 each, ~$40 per 1,000 questions.
+Not implemented (2026-10-12). When a corpus has more questions than `ragas.sample_per_corpus`, `eval` scores a seeded random subset (`ragas_sample`), so by chance it can over- or under-represent a document, a question type or the two-span pairs. A stratified draw would keep the question set's mix, e.g. proportionally per document and question type, while staying nested (a pilot is still the start of the full sample). It matters now: the full corpus has more questions than `ragas.sample_per_corpus` (500) in both corpora. The alternative is to score every question: about $0.009 each with `gpt-6-luna`, so ~$7 for the 756 questions the sample leaves out.
 
 ## Models on our own servers
 

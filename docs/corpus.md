@@ -24,9 +24,6 @@ uv run chunkeval parse --corpus papers --limit 2    # smoke test
 uv run chunkeval parse                              # every corpus; only new or changed PDFs are parsed
 ```
 
-On a `data/` parsed before [the guard](development.md#the-guard-on-the-data-folder), today's included, both are
-refused once until `--accept-config`. Pass it only with the config that built the data.
-
 **What it does** (`corpus/parsing.py`), per PDF, with Docling:
 1. Converts the PDF and keeps the body items in reading order (`parsing.include_labels`); page
    headers, footers and page numbers (Docling's furniture layer) never reach the text. Docling misses
@@ -120,9 +117,6 @@ The garbled-text check needs the English word lists in `/usr/share/dict` (`sudo 
 ```bash
 uv run chunkeval chunk           # every corpus, all 6 variants (~1 min)
 ```
-
-On a `data/` chunked before [the guard](development.md#the-guard-on-the-data-folder), today's included, it is
-refused once until `--accept-config`. Pass it only with the config that built the data.
 
 **What it does** (`corpus/chunking/`). Every document is cut by 3 methods, each with and without
 overlap (`chunking.methods`, `chunking.overlap`), to `chunking.target_tokens` (256) with a cap of

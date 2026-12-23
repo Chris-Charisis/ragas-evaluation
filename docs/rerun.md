@@ -12,8 +12,9 @@ Blocks marked **[source]** run on the machine that has the current corpus; every
 **new machine**. The paths assume the repo is cloned to `~/ragas-evaluation`.
 
 **Time and cost.** About 7 hours of unattended local compute up to the paid stage (most of it Q-A
-generation, critic and RAG answers), then the Ragas judge: roughly 10 hours and ~$34 at the current sample
-size (the dry run's estimate on the full corpus), with a hard cap in the config. Only `eval` costs money; nothing before it calls a paid API.
+generation, critic and RAG answers), then the Ragas judge: about 14 hours and $9 at the current sample
+size, as measured on the full corpus ([costs](evaluation.md#ragas-evaluation-eval)), with a hard cap in the config.
+Only `eval` costs money; nothing before it calls a paid API.
 
 ## Contents
 
@@ -107,7 +108,7 @@ grep -c '^OPENAI_API_KEY=sk-' .env    # 1
 **5.3 Tests**, in this order (the GPU tests must run while Ollama has no model loaded):
 
 ```bash
-uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # ~45 s, offline
+uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # offline
 uv run pytest -m gpu         # first run downloads bge-m3 and Qwen3-Embedding (~5.5 GB)
 uv run pytest -m weaviate    # touches only *_pytest collections
 uv run pytest -m ollama      # loads each model once; checks 100% GPU for the generators
@@ -203,6 +204,11 @@ differs from the config the run recorded, until you bump `run_id` or pass `--acc
 refuse when a setting differs from the one that built their output in `data/`, whatever the `run_id`
 ([the guard on the data folder](development.md#the-guard-on-the-data-folder)).
 
+**Run the stages from the command line,** as in section 8. For any config on `data/`, this one included, the UI
+locks `parse`, `chunk`, `embed`, `index`, `gen-qa` and `filter-qa`, and `retrieve` when it would replace the question
+vectors there, because it keeps that folder for the finished study ([locked
+stages](ui.md#the-finished-study-is-read-only)). Its other screens work as usual.
+
 ## 8. Run the pipeline
 
 Run the stages in this order. Each one logs to the console and to `runs/<run_id>/logs/`, and can be
@@ -210,8 +216,7 @@ re-run: it redoes only what is missing or out of date. Long stages are best run 
 so a closed terminal doesn't stop them. `uv run chunkeval status` shows which stages are done, stale or
 missing (it only reads, and works while a stage runs).
 
-The times are from the source machine (RTX 5070 Ti, 300 documents, 2026-10-20); "est." marks the one
-not measured on the full corpus yet.
+The times are from the source machine (RTX 5070 Ti, 300 documents, 2026-10-20 to 2026-10-22).
 
 **If `data/` already holds output made before the data folder's guard** (the source machine's, or a copy of
 it), `parse` (8.1 and 8.2), `chunk` (8.3) and `filter-qa` (8.7) each refuse once, with "nothing recorded how its
@@ -233,7 +238,7 @@ machine, where `data/` holds only the corpus (step 6) and each stage records its
 | 8.7 | `filter-qa` | 1 h 25 min |
 | 8.8 | `retrieve` | 1 min |
 | 8.9 | `answer` | 2 h 25 min |
-| 8.10 | `eval` (paid) | ~10 h (est.) |
+| 8.10 | `eval` (paid) | 14 h |
 | 8.11 | `report` | 15 s |
 
 ### 8.1 Parse
@@ -341,9 +346,8 @@ blind sample of 50 pairs to label: `runs/<run_id>/filter_qa_labelling.csv`.
 
 1. Label the sample on the UI's [Questions screen](ui.md#labelling-the-sample) (`uv run --group ui chunkeval ui`,
    view "Label the sample"): good or bad per pair, with a note if you like. The labels are saved to
-   `runs/<run_id>/qa_labels.csv`; a `label` typed into the sample's CSV isn't read. The
-   [labelling guide](../Labelling%20guide%20Q-A%20pairs%20for%20the%20agricultural%20retrieval%20evaluation.md),
-   if it was copied over, explains what counts as good.
+   `runs/<run_id>/qa_labels.csv`; a `label` typed into the sample's CSV isn't read. The screen says what
+   counts as good, and so does [Q-A filtering](qa.md#q-a-filtering-filter-qa).
 2. When all are labelled, the same view compares the labels with the filter's decisions
    ([hand labelling](qa.md#q-a-filtering-filter-qa): precision from the kept pairs, a rough recall from the
    rejected ones) and lists where they disagree.

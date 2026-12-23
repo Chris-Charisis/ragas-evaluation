@@ -72,8 +72,6 @@ uv run chunkeval filter-qa                    # every corpus in the config; asks
 uv run chunkeval filter-qa --corpus reports   # reports only: the other corpora's lines stay as they are
 ```
 
-On a `data/qa` filtered before its settings were recorded, today's included, both are refused once until `--accept-config` ([the guard](development.md#the-guard-on-the-data-folder)). Pass it only with the config that built the data.
-
 **What it does** (`qa/filtering.py`), in three layers, each only on what the one before kept:
 1. **Deterministic checks** (`deterministic_checks`), free, before any LLM call:
    - **On the question:** a reference to its source ("this study", "according to the passage", "described in the abstract", "for the study", "the authors"), a pronoun opening, a figure, table or section number, no final "?", two questions in one, fewer than 5 or more than 40 words. These are case-insensitive regexes; the old `phrase_blacklist` was case-sensitive. "in the context of <topic>" is allowed, because good questions use it to name their topic.

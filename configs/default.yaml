@@ -246,7 +246,7 @@ ragas:
   # Questions per corpus that `eval` scores, the same ones in every setup (paired). Drawn by a seeded
   # hash rank, so a smaller sample is the start of a larger one: the `--pilot` questions are part of
   # the full run, and raising this value only adds questions. All of them when a corpus has fewer.
-  # Kept as a cost guardrail (decided 2026-10-12): ~$0.04 per question across its 7 setups. The sample is
+  # Kept as a cost guardrail (decided 2026-10-12): ~$0.009 per question across its 7 setups. The sample is
   # not stratified (docs/future-work.md).
   sample_per_corpus: 500             # the 20-question pilot (2026-10-21) puts 500 at ~$9 with gpt-6-luna
   max_workers: 2                     # judge requests in flight; raise for the full corpus if the rate limit allows
