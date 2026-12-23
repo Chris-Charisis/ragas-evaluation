@@ -6,6 +6,8 @@ the repo root unless the block says otherwise. The "why" behind each setting is 
 [README.md](../README.md#documentation)) and in the comments of `configs/default.yaml`; this file is
 only the procedure.
 
+To try chunkeval on your own PDFs, use [getting-started.md](getting-started.md) instead.
+
 Blocks marked **[source]** run on the machine that has the current corpus; everything else runs on the
 **new machine**. The paths assume the repo is cloned to `~/ragas-evaluation`.
 
@@ -61,82 +63,19 @@ git push origin main
 
 ## 3. New machine: system setup
 
-**3.1 Packages** (git, the word lists the `audit` stage needs, rsync for the corpus copy):
+Follow [The system](getting-started.md#the-system) in the getting-started guide: packages, NVIDIA driver, Docker and uv. For
+the corpus copy (6A) you also need `rsync`:
 
 ```bash
-sudo apt update
-sudo apt install -y git curl openssl rsync wamerican wbritish
-ls /usr/share/dict/american-english /usr/share/dict/british-english
-```
-
-**3.2 NVIDIA driver.** Check first:
-
-```bash
-nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
-```
-
-The driver must be 580 or newer. If `nvidia-smi` is missing or older:
-
-```bash
-sudo ubuntu-drivers list          # shows the available versions
-sudo apt install -y nvidia-driver-580
-sudo reboot
-```
-
-**3.3 Docker** (for Weaviate):
-
-```bash
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker "$USER"
-# log out and back in (or reboot) so the group applies, then:
-docker run --rm hello-world
-docker compose version
-```
-
-**3.4 uv** (installs Python 3.12 itself when the project needs it; the version used is pinned here):
-
-```bash
-curl -LsSf https://astral.sh/uv/0.7.19/install.sh | sh
-source "$HOME/.local/bin/env"
-uv --version                      # uv 0.7.19
+sudo apt install -y rsync
 ```
 
 ## 4. New machine: Ollama and the models
 
-**4.1 Install Ollama 0.40.6** (the version the code was tested with; Gemma 4 needs 0.30.5 or newer):
-
-```bash
-curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION=0.40.6 sh
-ollama --version                  # ollama version is 0.40.6
-```
-
-**4.2 Server settings.** `check_ollama` refuses to run an LLM stage when these don't match
-`configs/default.yaml` (`ollama.context_length`, `ollama.concurrency`):
-
-```bash
-sudo mkdir -p /etc/systemd/system/ollama.service.d
-sudo tee /etc/systemd/system/ollama.service.d/override.conf > /dev/null <<'EOF'
-[Service]
-Environment="OLLAMA_CONTEXT_LENGTH=8192"
-Environment="OLLAMA_NUM_PARALLEL=2"
-Environment="OLLAMA_FLASH_ATTENTION=1"
-Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
-EOF
-sudo systemctl daemon-reload
-sudo systemctl restart ollama
-systemctl show ollama --property=Environment     # the four settings must be listed
-```
-
-**4.3 Pull the models** (~35 GB) and build the all-GPU Gemma tag. The Modelfile is in the repo, so clone
-first (step 5.1) or run the `ollama create` line after it:
-
-```bash
-ollama pull gemma4:12b-it-q8_0      # Q-A generator (base of the derived tag)
-ollama pull qwen3.5:9b-q8_0         # RAG generator
-ollama pull gpt-oss:20b             # critic
-ollama create gemma4-allgpu:12b-it-q8_0 -f ~/ragas-evaluation/ollama/gemma4-allgpu.Modelfile
-ollama list
-```
+First clone the repo ([The project](getting-started.md#the-project)), since one model is built from a file in it. Then follow
+[Ollama and the models](getting-started.md#ollama-and-the-models): Ollama 0.40.6, the version the code was tested with (Gemma 4
+needs 0.30.5 or newer), its server settings, and the models. `check_ollama` refuses to run an LLM stage when the settings
+don't match `configs/default.yaml` (`ollama.context_length`, `ollama.concurrency`).
 
 Compare the IDs with the source machine's. A different ID means the registry tag was updated since
 2026-10-20, i.e. a different model: the run still works and records the new digest in its provenance,
@@ -154,37 +93,18 @@ the source GPU: on any GPU that fits the model it puts every layer there.
 
 ## 5. New machine: the project
 
-**5.1 Clone and install** (~7 GB of packages, including torch and its CUDA libraries):
+**5.1 Install** as in [The project](getting-started.md#the-project), then run [the checks](getting-started.md#check-it).
+
+**5.2 The OpenAI key,** for `eval` and `pytest -m openai`. This types it into `.env` without it landing in the shell history:
 
 ```bash
-git clone git@github.com:Chris-Charisis/ragas-evaluation.git ~/ragas-evaluation
-cd ~/ragas-evaluation
-uv sync
-uv run chunkeval --help             # lists 11 stages, parse … report
-uv run python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-# expected: 2.14.1+cu130 True <your GPU>
-```
-
-**5.2 Secrets.** `.env` is git-ignored and never leaves the machine. Create it with a new Weaviate key
-and type the OpenAI key without it landing in the shell history:
-
-```bash
-cp .env.example .env && chmod 600 .env
-sed -i "s/^WEAVIATE_API_KEY=.*/WEAVIATE_API_KEY=$(openssl rand -hex 32)/" .env
 read -rsp "OpenAI API key: " KEY && sed -i "s|^OPENAI_API_KEY=.*|OPENAI_API_KEY=$KEY|" .env && unset KEY; echo
 grep -c '^OPENAI_API_KEY=sk-' .env    # 1
 ```
 
 `OLLAMA_BASE_URL=http://localhost:11434/v1` is already set by the template. `HF_TOKEN` may stay empty.
 
-**5.3 Weaviate** (version pinned to 1.39.8 in `docker-compose.yml`):
-
-```bash
-docker compose up -d
-curl -s http://localhost:8080/v1/.well-known/ready -o /dev/null -w "%{http_code}\n"    # 200
-```
-
-**5.4 Tests**, in this order (the GPU tests must run while Ollama has no model loaded):
+**5.3 Tests**, in this order (the GPU tests must run while Ollama has no model loaded):
 
 ```bash
 uv run pytest -m "not ollama and not openai and not gpu and not weaviate"   # ~45 s, offline
@@ -510,14 +430,14 @@ rsync -a ~/ragas-evaluation/data/qa/ USER@SOURCE_HOST:~/ragas-evaluation/data/qa
 
 | Symptom | Cause and fix |
 |---|---|
-| `torch.cuda.is_available()` is `False` | Driver older than 580, or no reboot after installing it (3.2). |
-| `docker: permission denied` | Not in the `docker` group yet: log out and back in (3.3). |
+| `torch.cuda.is_available()` is `False` | Driver older than 580, or no reboot after installing it ([The system](getting-started.md#the-system)). |
+| `docker: permission denied` | Not in the `docker` group yet: log out and back in. |
 | `Ollama is not reachable` | `sudo systemctl status ollama`; `sudo systemctl restart ollama`. |
-| `Ollama models not pulled: …` | Pull the tag, or build `gemma4-allgpu` (4.3). |
-| Context length or parallel slots don't match | The override isn't active: re-run the 4.2 block, then `systemctl show ollama --property=Environment`. |
+| `Ollama models not pulled: …` | Pull the tag, or build `gemma4-allgpu` ([commands](getting-started.md#ollama-and-the-models)). |
+| Context length or parallel slots don't match | The override isn't active: set it again ([commands](getting-started.md#ollama-and-the-models)), then `systemctl show ollama --property=Environment`. |
 | A generator below 100% on GPU (`check_ollama`, `pytest -m ollama`) | Something else holds GPU memory: `ollama ps`, `nvidia-smi`, stop it. On a GPU under 16 GB the models don't fit: a smaller quantization or the MoE alternatives in `configs/default.yaml` change the experiment (new `run_id`; [models partly on the CPU](future-work.md#models-partly-on-the-cpu)). |
 | `embed` or `retrieve` stops because Ollama holds a model | `ollama stop <name>`, then re-run. |
-| `audit`: English word lists missing | `sudo apt install wamerican wbritish` (3.1). |
+| `audit`: English word lists missing | `sudo apt install wamerican wbritish`. |
 | Weaviate 401 | `.env`'s key changed after the container started: `docker compose up -d --force-recreate`. |
 | Weaviate timeouts or gRPC errors | Port 50051 not mapped or the container down: `docker compose ps`. |
 | `index`: `exists, built from other inputs` | Collections from another corpus or `--limit` run: `uv run chunkeval index --recreate`. |

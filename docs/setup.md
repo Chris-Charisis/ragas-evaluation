@@ -1,34 +1,19 @@
 # Setup: Ollama and Weaviate
 
 The two local services the pipeline needs: Ollama for the three local LLMs, Weaviate for the 12
-collections. To set up a whole new machine step by step, follow [rerun.md](rerun.md); this file
-explains the settings.
+collections. To install them step by step, follow [getting-started.md](getting-started.md#2-install); this
+file explains the settings.
 
 ## Local LLMs (Ollama)
 
 Ollama runs as a system service here (version 0.40.6, upgraded from 0.30.4 on 2026-10-19 because `gemma4` needs 0.30.5 or newer; the dev run used 0.30.4). The code talks to its OpenAI-compatible endpoint, `http://localhost:11434/v1`, through the same `openai` client it uses for the judge (see `llm.py`). A containerised alternative is in `docker-compose.yml`, off by default; see [Moving Ollama to Docker](#moving-ollama-to-docker-optional) below.
 
-**One-time setup (system service):**
-```bash
-sudo systemctl edit ollama          # add the [Service] lines below, then:
-sudo systemctl restart ollama
-ollama pull gemma4:12b-it-q8_0      # Q-A generator, then the all-GPU tag the config uses:
-ollama create gemma4-allgpu:12b-it-q8_0 -f ollama/gemma4-allgpu.Modelfile
-ollama pull qwen3.5:9b-q8_0         # RAG generator
-ollama pull gpt-oss:20b             # critic
-```
-```ini
-[Service]
-Environment="OLLAMA_CONTEXT_LENGTH=8192"
-Environment="OLLAMA_NUM_PARALLEL=2"
-Environment="OLLAMA_FLASH_ATTENTION=1"
-Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
-```
+**Install, settings and models:** [the commands](getting-started.md#ollama-and-the-models).
 
 **Why these settings:**
-- **Context length.** Ollama's default context window is small. When a prompt is too long, it is cut *without an error*, so the system prompt quietly disappears. 0.30.4 cut it from the start down to the window; 0.40.6 cuts it to half the window, keeping only its first 5 tokens and the end. `chat` therefore treats any prompt of half the window or more as truncated and raises `ContextOverflowError`. No stage caches it, because it depends on the window, which no cache key holds: the stage stops at the end, and once the window is raised, the re-run asks exactly those prompts. 8192 tokens gives a 4,096-token prompt budget. The largest full-corpus prompt is 3,607 tokens (an answer from 5 chunks), 88% of it; `chat_many` warns when a batch's largest prompt reaches 80%. Changing `ollama.context_length` doesn't trip [the config guard](development.md#the-guard-on-a-runs-config).
-- **Parallel slots.** Each slot reserves its own context memory, so two slots is the safe number for `gpt-oss:20b` on this GPU. Set `ollama.concurrency` in the config to the same value; extra client threads only queue.
-- **Flash attention + q8_0 KV cache.** Together they roughly halve the context memory at negligible quality cost. That memory is what lets the models fit.
+- **Context length** (`OLLAMA_CONTEXT_LENGTH=8192`). Ollama's default context window is small. When a prompt is too long, it is cut *without an error*, so the system prompt quietly disappears. 0.30.4 cut it from the start down to the window; 0.40.6 cuts it to half the window, keeping only its first 5 tokens and the end. `chat` therefore treats any prompt of half the window or more as truncated and raises `ContextOverflowError`. No stage caches it, because it depends on the window, which no cache key holds: the stage stops at the end, and once the window is raised, the re-run asks exactly those prompts. 8192 tokens gives a 4,096-token prompt budget. The largest full-corpus prompt is 3,607 tokens (an answer from 5 chunks), 88% of it; `chat_many` warns when a batch's largest prompt reaches 80%. Changing `ollama.context_length` doesn't trip [the config guard](development.md#the-guard-on-a-runs-config).
+- **Parallel slots** (`OLLAMA_NUM_PARALLEL=2`). Each slot reserves its own context memory, so two slots is the safe number for `gpt-oss:20b` on this GPU. Set `ollama.concurrency` in the config to the same value; extra client threads only queue.
+- **Flash attention + q8_0 KV cache** (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`). Together they roughly halve the context memory at negligible quality cost. That memory is what lets the models fit.
 
 **Quantization.** Every Ollama tag is a quantized GGUF.
 - **Budget:** about 14.4 GB of GPU memory is free; the display uses about 1.6 GB.

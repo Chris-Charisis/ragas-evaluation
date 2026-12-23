@@ -163,4 +163,5 @@ Items 2.4 to 4.3 were built on a computer without the study's data and without t
 4. **Each screen on the real study:** Run has no buttons for it; for another experiment that shares `data/`, only the stages that would write into it are locked; Questions shows every question with its passage; Results shows its report.
 5. **A copy of the real data:** on the Setup screen, make an experiment with a data folder of its own from the study. Its documents and generated questions are copied, its kept questions are not ([why](ui.md#what-a-new-data-folder-takes-over)).
 6. **End to end and another subject:** checks 4 and 6 above. The prompt templates were never tried with a model.
-7. **Merge `UI-dev` into `main`.** Then remove this section.
+7. **Follow [getting-started.md](getting-started.md)** once with a few PDFs on another subject, up to the report; this also does check 6 above. Then remove its "Not tested end to end yet" note.
+8. **Merge `UI-dev` into `main`.** Then remove this section.
