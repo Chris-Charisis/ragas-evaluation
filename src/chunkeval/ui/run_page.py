@@ -1,11 +1,14 @@
 """The Run screen: every stage of the selected experiment with its state, progress, time left and log, and the
-buttons to run or stop it (docs/ui.md). It only draws; what it does is in `runner.py`, which has no Streamlit in it.
+buttons to run or stop it (docs/ui.md). It only draws; what it does is in `runner.py`, which has no Streamlit in it,
+and what it warns of before `eval` in `labelling.py`.
 
 Two rhythms. The page itself reruns on a click that is not inside the live part, such as the experiment selector.
 The live part is a fragment that reruns every REFRESH_SECONDS: it reads the progress records and the lock, which are
-cheap. `chunkeval status` is not: it is a subprocess of about 7 s on the finished study, run when an experiment is
-first shown, after a stage ends (one started here or one that was seen running) and on "Check again"; its result is
-kept per experiment in the session.
+cheap, and for `eval`'s warning the experiment's prompt files (not for a read-only run); for a new subject also its
+sample, its labels and the state of the question files, which are parsed again only after they changed.
+`chunkeval status` is not cheap: it is a subprocess of about 7 s on the finished study, run when an experiment is first
+shown, after a stage ends (one started here or one that was seen running) and on "Check again"; its result is kept per
+experiment in the session.
 
 Which buttons exist: none for a read-only run (`runner.READ_ONLY_RUNS`). A locked stage (`runner.locked_reason`: it
 would write into the finished study's data) has no Run button, no options and no Accept; its row says "locked", and a
@@ -16,6 +19,10 @@ while `runner.current_estimate` holds, a run button that carries the dollar amou
 (plan item 2.2). Its key holds the estimate's `written` stamp, which is passed on to `launch`, so a click on a button
 drawn for one estimate can never start a run for another; it isn't drawn while the start buttons are off.
 
+For a collection the critic's minimum score wasn't tried on, `eval`'s row warns until the experiment's sample is
+labelled, and links to the labelling (`labelling.eval_warning`, plan item 4.3). It blocks nothing, and a read-only run
+has no such warning.
+
 Configs with the same run_id share the launch records, so neither Accept nor the paid run is offered when the record
 on which it rests is of a command for another config file than the experiment shown (`runner.config_of`).
 
@@ -23,7 +30,7 @@ on which it rests is of a command for another config file than the experiment sh
 the top, on that experiment, and why a save failed under the form, each until another experiment is shown, a stage is
 started or the form is submitted again. The button is off while a save of the session is under way (`saving.py`).
 
-Reads:  everything `runner` reads
+Reads:  everything `runner` reads; for `eval`'s warning, what `labelling` reads
 Writes: through `runner` only
 Used by: ui/app.py
 """
@@ -38,7 +45,7 @@ import streamlit as st
 from chunkeval import cli, status
 from chunkeval.core import config, progress
 from chunkeval.core.schema import Config
-from chunkeval.ui import reuse, runner, saving, selector
+from chunkeval.ui import labelling, reuse, runner, saving, selector
 
 REFRESH_SECONDS = 2
 STATE_COLOR = {"up_to_date": "green", "partial": "orange", "stale": "red", "missing": "gray", "unknown": "violet"}
@@ -251,6 +258,8 @@ def _row(svc: runner.Services, experiment: runner.Experiment, cfg: Config, stage
             _last_run(record, estimate, now)
         if record and record.get("status") == "running":
             _progress(record, now)
+        if stage == "eval" and not read_only:       # above the estimate: to be read before the amount
+            _critic_warning(experiment, cfg)
         if estimate:
             _estimate(estimate)
         if check is not None:
@@ -314,6 +323,21 @@ def _progress(record: dict[str, Any], now: datetime) -> None:
     text = (f"{step} {done}/{total}, "
             + (f"~{progress.format_duration(left)} left" if left is not None else "time left not known yet"))
     st.progress(min(1.0, done / total) if total > 0 else 0.0, text=text)
+
+
+def _critic_warning(experiment: runner.Experiment, cfg: Config) -> None:
+    """That the critic wasn't tried on this collection, until the sample is labelled, with the way to the labelling."""
+    warning = labelling.eval_warning(cfg)
+    if warning is None:
+        return
+    st.warning(warning.text)
+    if warning.to_label:
+        from chunkeval.ui import questions_page             # it imports this module
+
+        # The icon: without one the link looks like a line of text under the warning.
+        st.page_link(st.Page(questions_page.page, title="Questions", url_path="questions"), label="Label the sample",
+                     icon=":material/arrow_forward:",
+                     query_params={"config": experiment.key, questions_page.VIEW_PARAM: questions_page.LABEL})
 
 
 def _estimate(estimate: dict[str, Any]) -> None:

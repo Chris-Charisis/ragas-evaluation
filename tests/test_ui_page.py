@@ -1,7 +1,8 @@
 """ui/run_page.py — the Run screen, with Streamlit's AppTest: the experiment selector, a row per stage, the busy rule
 on the buttons, Stop, a refused stage with its two choices, a new experiment, an estimate told from a finished
-evaluation, the paid run of `eval` (its button carries the amount, and only a current estimate has one), the
-finished study as read-only, and the locked stages of another experiment on its data folder.
+evaluation, the paid run of `eval` (its button carries the amount, and only a current estimate has one) and the warning
+before it for a new subject, the finished study as read-only, and the locked stages of another experiment on its data
+folder.
 
 Offline, under tmp_path (`ui_configs`: the configs folder, runs and data are temp dirs). `chunkeval status` and the
 launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a stage or signals a process.
@@ -13,6 +14,7 @@ import signal
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs
 
 import pytest
 import yaml
@@ -21,7 +23,8 @@ from streamlit.testing.v1 import AppTest
 from chunkeval import cli
 from chunkeval.core import config, progress
 from chunkeval.core.lock import stage_lock
-from chunkeval.ui import reuse, run_page, runner, saving, system_panel
+from chunkeval.ui import labelling, reuse, run_page, runner, saving, system_panel
+from test_ui_labelling import new_subject, sample_of
 from test_ui_reuse import Source
 from test_ui_setup_page import (app, auto_reruns, copy_said, go_to, polls, quick_saves,  # noqa: F401
                                 sidebar_says, slow_copy, tick)
@@ -1180,6 +1183,11 @@ def in_order(node):
         yield from in_order(child)
 
 
+def critic_warnings(at):
+    return [w.value for w in at.warning if "critic's minimum score" in w.value]
+
+
+
 @pytest.mark.parametrize("stage", ["parse", "chunk"])
 def test_why_a_form_didnt_save_is_under_that_form_only(services, ui_configs, stage):
     cfg = ui_configs.load()
@@ -1215,6 +1223,99 @@ def test_a_submit_drops_the_last_saves_message_before_it_is_drawn(services, stud
     assert not at.exception, at.exception
     assert not at.success and copy_said(at) == []
     copy.end()
+
+
+# --------------------------------------------------------------------------------------
+# The warning before `eval` for a collection the critic wasn't tried on
+# --------------------------------------------------------------------------------------
+
+def test_a_new_collection_is_warned_of_in_the_eval_row_above_the_estimate(services, ui_configs):
+    current_eval(ui_configs)
+    new_subject(ui_configs)
+    at = open_page(services)
+    assert not at.exception, at.exception
+    elements = list(in_order(at._tree))
+    (warned,) = [i for i, e in enumerate(elements) if e.type == "warning" and "critic's minimum score" in e.value]
+    rows = [i for i, e in enumerate(elements) if e.type == "markdown" and re.fullmatch(r"\*\*[a-z-]+\*\*", e.value)]
+    assert elements[max(i for i in rows if i < warned)].value == "**eval**"
+    below = [e.value for e in elements[warned:] if e.type == "text"]
+    assert below[0].startswith("Estimate, nothing was judged")
+    assert below[1].startswith("The estimate covers ")
+    assert "0 of 2 questions labelled" in elements[warned].value
+
+
+def test_the_warning_goes_on_the_next_draw_after_the_last_label(services, ui_configs):
+    cfg = new_subject(ui_configs)
+    first, second = sample_of(cfg).items
+    labelling.save(labelling.labels_path(cfg), first.key, labelling.GOOD, "")
+    at = open_page(services)
+    (warning,) = critic_warnings(at)
+    assert "1 of 2 questions labelled" in warning and at.main.get("page_link")
+    labelling.save(labelling.labels_path(cfg), second.key, labelling.BAD, "")
+    at.run()
+    assert not at.exception and critic_warnings(at) == [] and not at.main.get("page_link")
+
+
+def test_the_warning_changes_neither_button_nor_what_it_starts(services, fakes, ui_configs):
+    current_eval(ui_configs)
+
+    def estimate_and_pay():
+        at = open_page(services)
+        buttons = [(b.key, b.label, b.disabled) for b in at.button if b.key.startswith(("estimate:", "pay:"))]
+        warned = bool(critic_warnings(at))
+        fakes.started.clear()
+        at.button(key="estimate:default.yaml:eval").click().run()
+        pay_buttons(at)[0].click().run()
+        return warned, buttons, list(fakes.started)
+
+    warned, buttons, started = estimate_and_pay()
+    assert not warned and [disabled for _, _, disabled in buttons] == [False, False] and len(started) == 2
+    new_subject(ui_configs)
+    assert estimate_and_pay() == (True, buttons, started)
+
+
+def test_the_warning_shows_while_a_stage_runs(services, ui_configs):
+    cfg = new_subject(ui_configs)
+    with locked(cfg, "answer"):
+        at = open_page(services)
+    assert at.button(key="estimate:default.yaml:eval").disabled and len(critic_warnings(at)) == 1
+
+
+def test_only_the_experiment_of_a_new_collection_is_warned(services, ui_configs):
+    ui_configs.write("other", run_id="exp-b")
+    new_subject(ui_configs, "other")
+    at = open_page(services)                                # default.yaml has the shipped prompts, and no sample
+    assert critic_warnings(at) == [] and not at.main.get("page_link")
+    at.selectbox(key="experiment").select("other.yaml").run()
+    assert len(critic_warnings(at)) == 1
+
+
+def test_a_read_only_run_is_not_warned(services, ui_configs):
+    ui_configs.write("study", run_id=runner.READ_ONLY_RUNS[0])
+    new_subject(ui_configs, "study")
+    new_subject(ui_configs)
+    at = open_page(services)
+    assert len(critic_warnings(at)) == 1
+    at.selectbox(key="experiment").select("study.yaml").run()
+    assert not at.exception and critic_warnings(at) == [] and not at.main.get("page_link")
+
+
+def test_the_warning_links_to_the_labelling_of_the_experiment_when_there_is_something_to_label(services, ui_configs):
+    ui_configs.write("other", run_id="exp-b")
+    cfg = new_subject(ui_configs, "other")
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    at.query_params["config"] = "other.yaml"
+    at.run()
+    [link] = at.main.get("page_link")
+    assert (link.proto.label, link.proto.page, link.proto.external) == ("Label the sample", "questions", False)
+    assert link.proto.icon == ":material/arrow_forward:"            # else nobody sees that it is a link
+    assert parse_qs(link.proto.query_string) == {"config": ["other.yaml"], "view": ["label"]}
+    kinds = [e.type for e in in_order(at._tree)]
+    assert kinds[kinds.index("page_link") - 1] == "warning"
+    labelling.sample_path(cfg).unlink()
+    at.run()
+    (warning,) = critic_warnings(at)
+    assert "No sample to label" in warning and not at.main.get("page_link")
 
 
 # --------------------------------------------------------------------------------------

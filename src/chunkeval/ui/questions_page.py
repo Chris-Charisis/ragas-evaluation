@@ -2,7 +2,8 @@
 a rejected one, why, and hand labelling of the sample `filter-qa` draws (docs/ui.md). It only draws; what it reads,
 writes and works out is in `questions.py` and `labelling.py`, which have no Streamlit in them.
 
-Under the experiment selector, a switch between two views.
+Under the experiment selector, a switch between two views. A link may name the one to open (`?view=`, as the Run
+screen's to the labelling does): it is taken once and leaves the URL.
 
 Browse, top to bottom: the counts and their folder, the corpus, kept or rejected, the filters (reason, question type,
 search), the passages toggle, and ten questions with their page buttons. A change of the experiment or of a filter goes
@@ -23,7 +24,7 @@ A value of an unexpected shape inside a record that fits costs its own part of a
 
 Reads:  everything `questions` and `labelling` read
 Writes: runs/<run_id>/qa_labels.csv, through `labelling.save` when a label button is clicked
-Used by: ui/app.py (`page` and `report_not_saved`); ui/results_page.py links to `page`
+Used by: ui/app.py (`page` and `report_not_saved`); ui/results_page.py and ui/run_page.py link to `page`
 """
 from __future__ import annotations
 
@@ -51,6 +52,7 @@ PAGE_KEY = "questions:page"                 # the page buttons' key starts with 
 SHOWING_KEY = "questions:showing"           # (what the page number counts in, how often that has changed)
 ALL = ""                                    # "All", "Every reason", "Every type": no corpus or code is empty
 VIEW_KEY = "questions:view"
+VIEW_PARAM = "view"                         # in the URL of a link: the view to open
 BROWSE, LABEL = "browse", "label"
 VIEWS = {BROWSE: "Browse", LABEL: "Label the sample"}
 # Session state of hand labelling. The first two are each followed by the experiment's key and the sample's token, so
@@ -92,6 +94,11 @@ def report_not_saved(of_question: str | None = None) -> None:
 
 
 def _views(experiment: runner.Experiment, cfg: Config) -> None:
+    linked = st.query_params.get(VIEW_PARAM)
+    if linked is not None:
+        if linked in VIEWS:
+            st.session_state[VIEW_KEY] = linked
+        del st.query_params[VIEW_PARAM]         # once: left there, it would undo a later switch
     selector.keep_choice(VIEW_KEY, list(VIEWS), BROWSE)
     view = st.segmented_control("View", list(VIEWS), key=VIEW_KEY, required=True, persist_state="session",
                                 format_func=VIEWS.get)
@@ -220,11 +227,11 @@ def _label_view(experiment: runner.Experiment, cfg: Config, files: dict[str, que
     try:
         labels = labelling.read_labels(path)
     except labelling.LabelsError as e:
-        st.warning(questions.plain(f"{e}. The file is left as it is, and nothing can be labelled until it is fixed."))
+        st.warning(labelling.untrusted_line(e))
         return
     documents = questions.Documents(cfg)
     of_sample = f"{experiment.key}:{sample.token}"
-    if any(item.key not in labels for item in sample.items):
+    if sample.labelled(labels) < len(sample.items):
         st.caption("The filter's decisions are shown once all are labelled.")
         _one_question(experiment, of_sample, path, documents, sample.items, labels)
         _saved_line(of_sample)

@@ -1,6 +1,7 @@
 """Hand labelling of the sample `filter-qa` draws, without Streamlit: read the sample, match it with the question files,
 read and save the labels, and work out how often the critic and the checks agree with them (docs/ui.md, plan item 4.2).
-`questions_page.py` only draws.
+Also the warning the Run screen shows before `eval` until the sample of a new subject is labelled (plan item 4.3).
+`questions_page.py` and `run_page.py` only draw.
 
 The sample is runs/<run_id>/filter_qa_labelling.csv, which nothing here changes. The labels go into qa_labels.csv next
 to it, for every run: also for a read-only one (`runner.READ_ONLY_RUNS`), where it is the one file the UI writes under
@@ -19,9 +20,10 @@ nobody has read: `double_click` tells such a click, and the page saves nothing f
 Reading creates no file and no folder. A `problem` or a line returned here is Markdown, ready to show, with what comes
 from an error escaped; a `LabelsError`'s text is plain.
 
-Reads:  runs/<run_id>/filter_qa_labelling.csv and qa_labels.csv; the question files through `questions`
+Reads:  runs/<run_id>/filter_qa_labelling.csv and qa_labels.csv; the question files through `questions`; the config's
+        prompt files through `subject`
 Writes: runs/<run_id>/qa_labels.csv
-Used by: ui/questions_page.py
+Used by: ui/questions_page.py, ui/run_page.py
 """
 from __future__ import annotations
 
@@ -38,7 +40,7 @@ from typing import TYPE_CHECKING
 
 from chunkeval.core import config
 from chunkeval.core.schema import Config
-from chunkeval.ui import questions, runner
+from chunkeval.ui import questions, runner, subject
 
 if TYPE_CHECKING:
     from chunkeval.qa.generation import QAPair
@@ -123,6 +125,10 @@ class Sample:
         """A short name of these questions in this order: what the page keeps of a place in them goes under it."""
         return _short([item.key for item in self.items])
 
+    def labelled(self, labels: dict[Key, Label]) -> int:
+        """How many of the questions have a label. All of them: the sample is labelled."""
+        return sum(item.key in labels for item in self.items)
+
 
 def _sample_keys(path: Path) -> list[Key]:
     with open(path, encoding="utf-8-sig", newline="") as f:
@@ -201,6 +207,11 @@ class Label:
 
 class LabelsError(Exception):
     """qa_labels.csv can't be read or isn't what this module writes: it is never overwritten."""
+
+
+def untrusted_line(error: LabelsError) -> str:
+    """The line for a labels file that can't be trusted."""
+    return questions.plain(f"{error}. The file is left as it is, and nothing can be labelled until it is fixed.")
 
 
 def _key_of_row(row: dict[str, str]) -> Key:
@@ -339,3 +350,50 @@ def critic_sentence(found: Agreement) -> str | None:
     noun = "question" if found.verdicts == 1 else "questions"
     return (f"The critic agrees with your labels on {found.agree:,} of {found.verdicts:,} {noun} it gave a verdict on "
             f"({100 * found.agree / found.verdicts:.0f}%).")
+
+
+# --------------------------------------------------------------------------------------
+# The warning before `eval`
+# --------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class EvalWarning:
+    text: str                   # Markdown, ready to show
+    to_label: bool              # there are questions to label
+
+
+def _why_untried(found: subject.Found) -> str:
+    """`found`: `subject.untried_collection`."""
+    if found.unreadable:
+        about = f"it can't be told what this experiment's collection is: {questions.plain(found.unreadable)}"
+    elif found.values is None:
+        about = "this experiment's prompts don't say what its documents are about"
+    else:
+        about = f"this experiment's collection is “{questions.plain(found.values['subject_collection'])}”"
+    return (f"The critic's minimum score was only tried on {subject.SHIPPED['subject_collection']}, and {about}. It may "
+            "keep bad questions here or reject good ones, and the evaluation rests on the kept ones.")
+
+
+def eval_warning(cfg: Config) -> EvalWarning | None:
+    """What the Run screen says before `eval`; None when the collection is the shipped one or every question of this
+    experiment's sample has a label. The sample and the question files are read only for another subject, since the
+    screen asks every few seconds. It says nothing of what the filter decided: labelling is blind."""
+    found = subject.untried_collection(cfg.prompts)
+    if found is None:
+        return None
+    sample = read_sample(cfg, questions.question_files(cfg))
+    to_label = False
+    if sample.problem:
+        todo = sample.problem
+    else:
+        try:
+            done, total = sample.labelled(read_labels(labels_path(cfg))), len(sample.items)
+        except LabelsError as e:
+            todo = untrusted_line(e)
+        else:
+            if done == total:
+                return None
+            noun = "question" if total == 1 else "questions"
+            todo = f"Label the sample before you evaluate: {done:,} of {total:,} {noun} labelled."
+            to_label = True
+    return EvalWarning(f"{_why_untried(found)}\n\n{todo}", to_label)

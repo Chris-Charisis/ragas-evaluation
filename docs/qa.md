@@ -101,7 +101,7 @@ Every pair that passes is kept, with no down-sampling (decided 2026-10-11). `fil
 
 **Hand labelling, to calibrate the threshold.** Do it on the final corpus, with a new `run_id`.
 - **The sample:** half of it is kept pairs, half pairs rejected by the checks or the critic (duplicates are good pairs, not a verdict). The rows are shuffled and carry the passage and evidence, but not the filter's decision, so the labels can't be biased by it.
-- **Labelling:** on the UI's [Questions screen](ui.md#labelling-the-sample), view "Label the sample": one question at a time with its passage, a note and the buttons Good and Bad. The labels are saved to `runs/<run_id>/qa_labels.csv` (`label`: 1 = good pair, 0 = bad), also for `full_data-v1.0`. A `label` typed into `filter_qa_labelling.csv` itself isn't read.
+- **Labelling:** on the UI's [Questions screen](ui.md#labelling-the-sample), view "Label the sample": one question at a time with its passage, a note and the buttons Good and Bad. The labels are saved to `runs/<run_id>/qa_labels.csv` (`label`: 1 = good pair, 0 = bad), also for `full_data-v1.0`. For a collection the threshold wasn't tried on, the [Run screen](ui.md#evaluating-eval) warns before `eval` until the sample is labelled. A `label` typed into `filter_qa_labelling.csv` itself isn't read.
 - **What counts as good:** the question makes sense on its own and has one clear answer, and the passage fully supports the answer given. These are the critic's criteria ([prompts/qa_critic.md](../prompts/qa_critic.md)):
   - **groundedness:** everything the answer says is stated in the passage.
   - **answerability:** the answer gives what the question asks for, all of it.

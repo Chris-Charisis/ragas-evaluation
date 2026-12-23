@@ -381,3 +381,19 @@ def test_the_query_prompt_has_qwens_format(cfg):
                                     "instruct: x\nQuery:"])
 def test_other_query_prompts_take_no_instruction(prompt):
     assert not subject.takes_instruction(prompt)
+
+
+# --------------------------------------------------------------------------------------
+# A collection the critic's minimum score wasn't tried on
+# --------------------------------------------------------------------------------------
+
+def test_only_another_collection_than_the_shipped_one_is_untried(tmp_path):
+    assert subject.untried_collection(at(SHIPPED)) is None
+    others = {**subject.SHIPPED, "subject_asker": "a nurse", "subject_details": "a ward"}
+    assert subject.untried_collection(write(tmp_path / "shipped", subject.prompt_files(others))) is None
+    found = subject.untried_collection(write(tmp_path / "other", subject.prompt_files(HOSPITAL)))
+    assert found.values == HOSPITAL
+    own = write(tmp_path / "own", {name: "## system\nMy own.\n" for name in subject.NAMES})
+    assert subject.untried_collection(own) == subject.Found()
+    (tmp_path / "own" / "qa_critic.md").unlink()
+    assert "qa_critic.md can't be read (FileNotFoundError)" in subject.untried_collection(own).unreadable

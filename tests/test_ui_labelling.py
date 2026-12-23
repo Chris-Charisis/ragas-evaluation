@@ -1,21 +1,24 @@
 """ui/labelling.py — hand labelling without Streamlit: the sample of a real `filter-qa` and made-up ones matched with the
-question files, saving and reading the labels, the agreement of the critic and the checks with them, and each case in
-which nothing can be labelled.
+question files, saving and reading the labels, the agreement of the critic and the checks with them, each case in
+which nothing can be labelled, and the warning before `eval` for a new subject.
 
 Offline, under tmp_path, on the made-up workspace of test_ui_questions.py.
 """
 import csv
+import re
 import threading
 import time
 
 import pytest
+import yaml
 
 from chunkeval.core.store import write_jsonl
 from chunkeval.qa import filtering
-from chunkeval.ui import labelling, questions, runner
+from chunkeval.ui import labelling, questions, runner, subject
 from test_filtering import stage  # noqa: F401  (the fixture)
 from test_ui_questions import duplicate, make_doc, pair, rejected, write_workspace
 from test_ui_results_page import snapshot
+from test_ui_subject import HOSPITAL, write
 
 
 def write_sample(cfg, records):
@@ -49,6 +52,25 @@ def label_all(cfg, labels_by_id):
     for item in items:
         labelling.save(labelling.labels_path(cfg), item.key, labels_by_id[item.pair.id], "")
     return labelling.agreement(items, labelling.read_labels(labelling.labels_path(cfg)))
+
+
+def subject_prompts(cfg, folder, **changes):
+    """Give `cfg` prompt files of its own in `folder`, filled for HOSPITAL with `changes`."""
+    own = write(folder, subject.prompt_files({**HOSPITAL, **changes}))
+    for name in subject.NAMES:
+        setattr(cfg.prompts, name, getattr(own, name))
+
+
+def new_subject(ui_configs, name="default"):
+    """Give the config `name` of `ui_configs` the prompts of another subject, and a sample of two questions."""
+    cfg = ui_configs.load(name)
+    subject_prompts(cfg, ui_configs.tmp_path / "prompts" / name)
+    path = ui_configs.configs_dir / f"{name}.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["prompts"] = {key: str(getattr(cfg.prompts, key)) for key in subject.NAMES}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    made(cfg)
+    return ui_configs.load(name)
 
 
 # --------------------------------------------------------------------------------------
@@ -460,3 +482,155 @@ def test_another_threshold_changes_the_outcome_with_the_same_labels(stage):
 
 def test_the_share():
     assert labelling.share(21, 25) == "21 of 25 (84%)" and labelling.share(0, 1) == "0 of 1 (0%)"
+
+
+# --------------------------------------------------------------------------------------
+# The warning before `eval`
+# --------------------------------------------------------------------------------------
+
+def as_read(text):
+    """A Markdown string as the reader sees it."""
+    return re.sub(r"\\(.)", r"\1", text).replace("\u200b", "").replace("\u2060", "")
+
+
+@pytest.fixture
+def hospital(cfg, tmp_path):
+    """An experiment of another subject, on an empty data folder."""
+    cfg.run_id = "exp-a"
+    subject_prompts(cfg, tmp_path / "prompts")
+    return cfg
+
+
+def reason(about):
+    """The first part of a warning, as read."""
+    return ("The critic's minimum score was only tried on agricultural research papers and reports, and " + about
+            + ". It may keep bad questions here or reject good ones, and the evaluation rests on the kept ones.")
+
+
+OF_HOSPITAL = reason("this experiment's collection is “contracts and policies of a hospital”")
+
+
+@pytest.mark.parametrize("values", [None, {}, {"subject_asker": "a nurse", "subject_details": "a ward"}],
+                         ids=["shipped files", "filled with the shipped values", "another asker and details"])
+def test_the_shipped_collection_has_no_warning_and_reads_no_questions(cfg, tmp_path, monkeypatch, values):
+    cfg.run_id = "exp-a"
+    if values is not None:
+        subject_prompts(cfg, tmp_path / "prompts", **{**subject.SHIPPED, **values})
+    monkeypatch.setattr(questions, "question_files", lambda cfg: pytest.fail("the question files were read"))
+    assert labelling.eval_warning(cfg) is None
+
+
+def test_another_collection_is_warned_of_until_every_question_of_the_sample_is_labelled(hospital):
+    cfg = hospital
+    first, second, third = map(labelling.key_of, made(cfg, 3))
+    path = labelling.labels_path(cfg)
+
+    def counted(text):
+        warning = labelling.eval_warning(cfg)
+        assert warning.to_label
+        assert as_read(warning.text) == f"{OF_HOSPITAL}\n\nLabel the sample before you evaluate: {text} labelled."
+
+    counted("0 of 3 questions")
+    labelling.save(path, first, labelling.GOOD, "")
+    labelling.save(path, second, labelling.BAD, "")
+    counted("2 of 3 questions")
+    labelling.save(path, third, labelling.BAD, "")
+    assert labelling.eval_warning(cfg) is None
+
+
+def test_a_sample_of_one_question(hospital):
+    made(hospital, 1)
+    assert labelling.eval_warning(hospital).text.endswith("0 of 1 question labelled.")
+
+
+def test_without_a_sample_the_warning_says_who_writes_it(hospital):
+    made(hospital)
+    labelling.sample_path(hospital).unlink()
+    warning = labelling.eval_warning(hospital)
+    assert not warning.to_label and as_read(warning.text).startswith(OF_HOSPITAL + "\n\nNo sample to label: ")
+    assert warning.text.endswith("Run `filter-qa` on the Run screen.")
+
+
+@pytest.mark.parametrize("damage", [
+    lambda cfg: write_sample(cfg, [pair(make_doc(), 7)]),
+    lambda cfg: labelling.sample_path(cfg).write_bytes(b"\xff\xfe\x00"),
+    lambda cfg: filtering.filter_paths(cfg)["rejected"].unlink(),
+], ids=["all made again", "unreadable sample", "missing question file"])
+def test_the_warning_gives_the_samples_own_line_when_nothing_can_be_labelled(hospital, damage):
+    made(hospital)
+    damage(hospital)
+    warning = labelling.eval_warning(hospital)
+    problem = sample_of(hospital).problem
+    assert problem and not warning.to_label and warning.text.endswith("\n\n" + problem)
+    assert as_read(warning.text).startswith(OF_HOSPITAL)
+
+
+def test_a_labels_file_that_cant_be_trusted_is_named_and_left_as_it_is(hospital):
+    made(hospital)
+    path = labelling.labels_path(hospital)
+    path.write_text("id,label\n1,2\n", encoding="utf-8")
+    warning = labelling.eval_warning(hospital)
+    assert not warning.to_label and path.read_text(encoding="utf-8") == "id,label\n1,2\n"
+    said = as_read(warning.text).split("\n\n")[1]
+    assert "qa_labels.csv doesn't have the columns" in said
+    assert said.endswith("The file is left as it is, and nothing can be labelled until it is fixed.")
+
+
+def test_the_warning_is_the_same_for_kept_and_rejected_questions(hospital):
+    doc = make_doc()
+    records = [pair(doc, 1), pair(doc, 2)]
+    write_sample(hospital, records)
+    write_workspace(hospital, [doc], kept=records)
+    of_kept = labelling.eval_warning(hospital)
+    questions._load.cache_clear()           # two writes within one tick of the clock can't be told apart
+    write_workspace(hospital, [doc], rejects=[rejected(doc, 1), rejected(doc, 2)])
+    assert labelling.eval_warning(hospital) == of_kept
+
+
+@pytest.mark.parametrize("edit", [lambda text: "## system\nMy own.\n",
+                                  lambda text: text.replace("a hospital administrator", "a nurse")],
+                         ids=["no header", "headers that disagree"])
+def test_prompts_that_dont_say_the_subject_are_warned_of(hospital, edit):
+    path = hospital.prompts.qa_critic
+    path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8")
+    made(hospital)
+    warning = labelling.eval_warning(hospital)
+    said = reason("this experiment's prompts don't say what its documents are about")
+    assert warning.to_label and as_read(warning.text).startswith(said + "\n\n")
+
+
+def test_the_warning_names_a_prompt_file_that_cant_be_read(hospital, tmp_path):
+    hospital.prompts.qa_critic = tmp_path / "a_*gone*.md"
+    warning = labelling.eval_warning(hospital)
+    said = as_read(warning.text)
+    assert said.startswith("The critic's minimum score was only tried on agricultural research papers and reports, and "
+                           "it can't be told what this experiment's collection is: ")
+    assert "a_*gone*.md can't be read (FileNotFoundError). It may keep bad" in said and "*gone*" not in warning.text
+
+
+def test_a_collection_with_markdown_characters_is_shown_as_written(cfg, tmp_path):
+    cfg.run_id = "exp-a"
+    collection = "*deeds* of [land](x) :smile: for $5 -> `lots` at www.example.org"
+    subject_prompts(cfg, tmp_path / "prompts", subject_collection=collection)
+    text = labelling.eval_warning(cfg).text
+    assert f"“{questions.plain(collection)}”" in text and f"“{collection}”" in as_read(text)
+
+
+def test_labels_in_another_experiments_folder_dont_count(hospital):
+    cfg = hospital
+    records = made(cfg)
+    cfg.run_id = "exp-b"
+    write_sample(cfg, records)
+    label_all(cfg, {record.id: labelling.GOOD for record in records})
+    assert labelling.eval_warning(cfg) is None
+    cfg.run_id = "exp-a"                                    # the same questions, its own sample
+    assert labelling.eval_warning(cfg).text.endswith("0 of 2 questions labelled.")
+
+
+def test_the_warning_creates_nothing(hospital, tmp_path):
+    before = snapshot(tmp_path)
+    assert labelling.eval_warning(hospital) and snapshot(tmp_path) == before
+    assert not hospital.paths.runs_dir.exists() and not hospital.paths.data_dir.exists()
+    made(hospital)
+    before = snapshot(tmp_path)
+    assert labelling.eval_warning(hospital).to_label and snapshot(tmp_path) == before

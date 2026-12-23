@@ -10,11 +10,11 @@ experiment: the stages hash the whole file, so the same subject has to give the 
 reuse the questions.
 
 Reading the subject back (`read`): the shipped files mean the shipped subject, files with that header the subject it
-names, anything else no known subject.
+names, anything else no known subject. `untried_collection` is what the Run screen's warning before `eval` goes by.
 
 Reads:  prompts/templates/*.md, prompts/*.md, the config's prompt files
 Writes: nothing (`setup.save` writes the files)
-Used by: ui/setup.py, ui/reuse.py, ui/setup_page.py
+Used by: ui/setup.py, ui/reuse.py, ui/setup_page.py, ui/labelling.py
 """
 from __future__ import annotations
 
@@ -138,3 +138,14 @@ def read(prompts: Prompts) -> Found:
     except SubjectError:                        # can't be told; making new prompts says which template is wrong
         return Found(values)
     return Found(values, edited=any(data[name] != made[name].encode("utf-8") for name in NAMES))
+
+
+def untried_collection(prompts: Prompts) -> Found | None:
+    """None when the prompt files say that the collection is the shipped one, whoever asks and whatever makes a question
+    specific: the critic's minimum score (`qa.critic_min_score`) was only tried on those documents. Else what `read`
+    found: another collection, no known subject, or why a file can't be read. It goes by the prompts alone, so other
+    documents under unchanged shipped prompts count as the shipped ones."""
+    found = read(prompts)
+    if found.values and found.values["subject_collection"] == SHIPPED["subject_collection"]:
+        return None
+    return found

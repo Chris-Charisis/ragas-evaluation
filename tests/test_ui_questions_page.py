@@ -1,13 +1,14 @@
 """ui/questions_page.py — the Questions screen, with Streamlit's AppTest: on the output of a real `filter-qa` (fake
 critic) and on made-up workspaces (test_ui_questions.py): the counts, the corpora, kept and rejected, the filters and
 the page buttons, the passages and their toggle, a question file or a document that is missing, broken or out of date,
-questions made again since they were filtered, unexpected values in a record, the choices through app.py, and that
-nothing is written.
+questions made again since they were filtered, unexpected values in a record, the view a link names, the choices through
+app.py, and that nothing is written.
 
 Offline, under tmp_path. The system panel's outside world is replaced by the fakes of test_ui_system.py.
 """
 import re
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import pytest
 import yaml
@@ -17,6 +18,7 @@ from chunkeval.core.store import write_json, write_jsonl
 from chunkeval.qa import filtering
 from chunkeval.ui import questions, run_page, runner, system_panel
 from test_filtering import GOOD_Q, stage, two_corpora  # noqa: F401  (`stage`, `two_corpora`: fixtures)
+from test_ui_labelling import made as sampled, new_subject
 from test_ui_questions import duplicate, make_doc, pair, parsed, recreate, rejected, reparsed, write_workspace
 from test_ui_results_page import go_to, make_services, snapshot
 from test_ui_system import make_world, net, procs, world  # noqa: F401  (fixtures: the system check's outside world)
@@ -565,6 +567,49 @@ def test_text_of_the_documents_and_the_models_is_escaped_everywhere(made):
 
 
 # --------------------------------------------------------------------------------------
+# The view a link names
+# --------------------------------------------------------------------------------------
+
+def view(at):
+    return at.segmented_control(key="questions:view")
+
+
+def switch(at, name):
+    view(at).set_value(name)
+    return run(at)
+
+
+def follow(at, name):
+    """The next run is that of a link to `?view=<name>`."""
+    at.query_params["view"] = name
+    run(at)
+    assert "view" not in at.query_params and at.query_params["config"] == "default.yaml"
+    return at
+
+
+def test_a_link_opens_the_labelling_view_once(made):
+    cfg, services = made
+    sampled(cfg)
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    follow(at, "label")
+    assert view(at).value == "label" and "Question 1 of 2 · 0 labelled" in texts(at)
+    switch(at, "browse")
+    assert view(at).value == "browse" and view(run(at)).value == "browse"     # the link doesn't undo the switch
+    assert view(follow(at, "label")).value == "label"                         # also when Browse was chosen before
+    assert view(follow(at, "browse")).value == "browse"
+
+
+@pytest.mark.parametrize("name", ["labelling", "Label"])
+def test_a_link_to_no_view_is_ignored(made, name):
+    cfg, services = made
+    sampled(cfg)
+    at = AppTest.from_function(page_script, args=(services,), default_timeout=30)
+    assert view(follow(at, name)).value == "browse"
+    switch(at, "label")
+    assert view(follow(at, name)).value == "label"
+
+
+# --------------------------------------------------------------------------------------
 # The page writes nothing
 # --------------------------------------------------------------------------------------
 
@@ -613,3 +658,28 @@ def test_the_choices_outlive_a_change_of_screen(ui_configs, tmp_path, world, mon
     assert at.text_input(key="questions:search").value == "rejected"
     assert at.toggle(key="questions:passages").value is False
     assert line(at) == "Questions 11–20 of 25"
+
+
+def test_the_run_screens_link_lands_on_the_labelling_of_the_same_experiment(ui_configs, tmp_path, world, monkeypatch):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    new_subject(ui_configs, "other")
+    services = make_services(ui_configs.configs_dir, tmp_path)
+    monkeypatch.setattr(run_page, "default_services", lambda: services)
+    monkeypatch.setattr(system_panel, "default_world", lambda: world)
+    at = run(AppTest.from_file(str(Path(run_page.__file__).with_name("app.py")), default_timeout=30))
+    at.selectbox(key="experiment").select("other.yaml")
+    run(at)
+    go_to(at, "Questions")
+    switch(switch(at, "label"), "browse")                   # Browse was chosen before
+    go_to(at, "Run")
+    [link] = at.main.get("page_link")
+    at._page_hash = link.proto.page_script_hash             # what a click does
+    at.query_params = {name: values[0] for name, values in parse_qs(link.proto.query_string).items()}
+    run(at)
+    assert [t.value for t in at.title] == ["Questions"]
+    assert at.selectbox(key="experiment").value == "other.yaml" and view(at).value == "label"
+    assert "view" not in at.query_params and "Question 1 of 2 · 0 labelled" in texts(at)
+    switch(at, "browse")
+    go_to(at, "Run")
+    assert view(go_to(at, "Questions")).value == "browse"
