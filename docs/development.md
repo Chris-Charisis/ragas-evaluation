@@ -16,6 +16,8 @@ src/chunkeval/
 │   ├── saving.py       a save of both screens in a thread of its own: the buttons off meanwhile, its sidebar lines and outcome
 │   ├── setup_page.py   the Setup screen: draws only
 │   ├── run_page.py     the Run screen: draws only
+│   ├── questions.py    what the Questions screen reads of the kept and rejected questions and works out; only reads, never imports streamlit
+│   ├── questions_page.py the Questions screen: draws only
 │   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
 │   ├── results_page.py the Results screen: draws only
 │   ├── selector.py     the experiment selector of the screens

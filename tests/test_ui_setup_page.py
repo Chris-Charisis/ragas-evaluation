@@ -558,7 +558,7 @@ def go_to(at, title):
 
 
 def test_app_py_has_setup_first_and_starts_on_run(app):
-    assert [page["page_name"] for page in app._registered_pages.values()] == ["Setup", "Run", "Results"]
+    assert [page["page_name"] for page in app._registered_pages.values()] == ["Setup", "Run", "Questions", "Results"]
     assert [page["url_pathname"] for page in app._registered_pages.values()][0] == "setup"
     assert [t.value for t in app.title] == ["Run"]
 

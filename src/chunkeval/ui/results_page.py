@@ -1,9 +1,9 @@
 """The Results screen: the selected experiment's newest report, without running anything (docs/ui.md). It only draws;
 what it reads and works out is in `results.py`, which has no Streamlit in it.
 
-Top to bottom: the experiment selector, the report's folder and time, its warnings, the differences from the baseline
-(a metric, a corpus, a chart and a table), where the answers end up, the full report behind a toggle, and a download
-of any table.
+Top to bottom: the experiment selector, the report's folder and time, a link to the Questions screen, the report's
+warnings, the differences from the baseline (a metric, a corpus, a chart and a table), where the answers end up, the
+full report behind a toggle, and a download of any table.
 
 Each run of the page resolves `reports/latest` once. A file that is missing or can't be read costs its own section one
 line that names it, never the page. No download reruns the page. Altair and pandas are imported inside the functions,
@@ -24,7 +24,7 @@ import streamlit as st
 
 from chunkeval.core import config
 from chunkeval.core.schema import Config
-from chunkeval.ui import results, run_page, runner, selector
+from chunkeval.ui import questions_page, results, run_page, runner, selector
 
 if TYPE_CHECKING:
     import altair as alt
@@ -46,27 +46,16 @@ def page() -> None:
 
 def render(svc: runner.Services) -> None:
     st.title("Results")
-    experiments = runner.list_experiments(svc.configs_dir, svc.default_config)
-    if not experiments:
-        st.error(f"No config in {config.shown_path(svc.configs_dir)}.")
+    chosen = selector.select_config(svc)
+    if chosen is None:
         return
-    experiment = selector.select(svc, experiments)
-    cfg, error = None, experiment.error
-    if not error:
-        try:
-            cfg = config.load_config(experiment.path)
-        except Exception as e:
-            error = f"{type(e).__name__}: {e}"
-    if cfg is None:
-        st.error(f"{config.shown_path(experiment.path)} can't be loaded:")
-        st.code(error, language=None, wrap_lines=True)
-        return
+    experiment, cfg = chosen
     with st.spinner("Reading the report …"):            # the first time also loads the analysis modules
         report, why = results.find_report(cfg)
     if report is None:
         st.info(why)
         return
-    _report(cfg, report)
+    _report(experiment, cfg, report)
 
 
 def _dark() -> bool:
@@ -94,18 +83,16 @@ def _section(path: Path) -> Iterator[None]:
         _problem(f"{config.shown_path(path)} can't be shown: {type(e).__name__}: {' '.join(str(e).split())}")
 
 
-def _choice(key: str, options: list[str], default: str) -> None:
-    """Keep a widget's choice while it is among the options, else set the default: before the widget is drawn."""
-    kept = st.session_state.get(key)
-    st.session_state[key] = kept if kept in options else default
-
-
-def _report(cfg: Config, report: results.Report) -> None:
+def _report(experiment: runner.Experiment, cfg: Config, report: results.Report) -> None:
     record, problem = _load(report.record)
     record = record or {}
     generated = str(record.get("generated") or "")[:16].replace("T", " ")
     st.caption(f"Report `{report.folder.name}`" + (f", generated {generated}" if generated else "")
                + f", in `{config.shown_path(report.folder)}`")
+    # A page of the same url_path as app.py's is that page to Streamlit. The experiment goes along in the URL, so that
+    # it stays selected when the link is opened in a new tab too.
+    st.page_link(st.Page(questions_page.page, title="Questions", url_path="questions"), label="See the questions",
+                 query_params={"config": experiment.key})
     if problem:
         _problem(problem)
     _warnings(cfg, report)
@@ -178,7 +165,7 @@ def _metric(report: results.Report, record: dict[str, Any], loaded: dict[str, tu
     metric = None
     if found:
         by_id = {m.id: m for m in found}
-        _choice(METRIC_KEY, list(by_id), results.default_metric(found).id)
+        selector.keep_choice(METRIC_KEY, list(by_id), results.default_metric(found).id)
         metric = by_id[st.selectbox("Metric", list(by_id), key=METRIC_KEY,
                                     format_func=lambda i: results.metric_label(by_id[i], record))]
         st.caption(results.metric_description(metric))
@@ -191,7 +178,7 @@ def _corpus(corpora: list[str]) -> str | None:
     """The corpus radio, one choice for both sections; None when there is no corpus to offer."""
     if not corpora:
         return None
-    _choice(CORPUS_KEY, corpora, corpora[0])
+    selector.keep_choice(CORPUS_KEY, corpora, corpora[0])
     return st.radio("Corpus", corpora, key=CORPUS_KEY, horizontal=True, format_func=str.capitalize)
 
 
@@ -361,6 +348,6 @@ def _all_tables(report: results.Report) -> None:
     if not names:
         st.text("The report has no tables.")
         return
-    _choice(TABLE_KEY, names, names[0])
+    selector.keep_choice(TABLE_KEY, names, names[0])
     chosen = st.selectbox("Table", names, key=TABLE_KEY)
     _download("Download the table", report, chosen, "results:download:table")

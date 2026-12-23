@@ -666,8 +666,26 @@ def checked_against(at):
 
 
 def test_app_py_registers_the_pages_and_starts_on_run(app):
-    assert [page["page_name"] for page in app._registered_pages.values()] == ["Setup", "Run", "Results"]
+    assert [page["page_name"] for page in app._registered_pages.values()] == ["Setup", "Run", "Questions", "Results"]
     assert [t.value for t in app.title] == ["Run"]
+
+
+def test_results_links_to_the_questions_of_the_same_experiment(app):
+    app.selectbox(key="experiment").select("other.yaml").run()
+    go_to(app, "Results")
+    [link] = app.main.get("page_link")
+    questions = next(h for h, page in app._registered_pages.items() if page["page_name"] == "Questions")
+    assert (link.proto.label, link.proto.page, link.proto.page_script_hash) == \
+        ("See the questions", "questions", questions)
+    assert link.proto.query_string == "config=other.yaml" and not link.proto.external
+    # Below the caption that names the report.
+    kinds = [e.type for e in app.main]
+    assert kinds.index("page_link") == kinds.index("caption") + 1
+    assert app.main.caption[0].value.startswith("Report `20261014-000000`")
+    app._page_hash = link.proto.page_script_hash                    # what a click does
+    app.run()
+    assert not app.exception and [t.value for t in app.title] == ["Questions"]
+    assert app.selectbox(key="experiment").value == "other.yaml"
 
 
 def test_the_experiment_is_shared_between_the_screens_in_both_directions(app):

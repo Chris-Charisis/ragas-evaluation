@@ -1,16 +1,17 @@
 """The Streamlit entry point of `chunkeval ui`: page config, the navigation and, below it in the sidebar, the saves of
 new experiments (`saving.py`) and the system check of every screen. Each screen is a module of its own (`setup_page.py`,
-`run_page.py`, `results_page.py`); a later item adds its page to `pages` here.
+`run_page.py`, `questions_page.py`, `results_page.py`).
 
 Run by `chunkeval ui` as `python -m streamlit run <this file> -- --config <file>`; not meant to be imported.
 """
 import streamlit as st
 
-from chunkeval.ui import results_page, run_page, saving, setup_page, system_panel
+from chunkeval.ui import questions_page, results_page, run_page, saving, setup_page, system_panel
 
 st.set_page_config(page_title="chunkeval", layout="wide")
 pages = [st.Page(setup_page.page, title="Setup", url_path="setup"),
          st.Page(run_page.page, title="Run", url_path="run", default=True),
+         st.Page(questions_page.page, title="Questions", url_path="questions"),
          st.Page(results_page.page, title="Results", url_path="results")]
 page = st.navigation(pages)
 saving.take()           # before the sidebar, which checks against the experiment a save has just made
