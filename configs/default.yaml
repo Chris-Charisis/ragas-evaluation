@@ -3,7 +3,7 @@
 # Another experiment: a config that starts with `extends: default.yaml` and holds only what differs,
 # passed with --config (see docs/development.md#configs-for-other-experiments).
 
-run_id: "full_data-v1.0"            # artefacts go to runs/<run_id>/ — bump it for every new experiment
+run_id: "full_data-v1.0"            # artefacts go to runs/<run_id>/. The finished study: a new experiment gets its own config
 seed: 42                      # used for sampling docs/units/questions, the bootstrap and the LLM `seed` parameter
 
 paths:

@@ -952,7 +952,8 @@ def run(cfg: Config, secrets: Secrets, corpora: list[str], limit: int | None = N
     if clashes:
         raise RuntimeError(f"{len(clashes)} doc id(s) already used by another corpus: {'; '.join(clashes[:5])}"
                            f"{'; ...' if len(clashes) > 5 else ''}. Question ids are <doc_id>:<unit_id>, without "
-                           f"the corpus, so give the new corpus's files their own prefix (docs/rerun.md, 6B)")
+                           f"the corpus, so give the new corpus's files their own prefix (docs/development.md, "
+                           f"\"Configs for other experiments\")")
     total = 0                                  # the PDFs `parse_corpus` will go through (a missing folder fails there)
     for corpus in corpora:
         folder = cfg.paths.corpora[corpus]

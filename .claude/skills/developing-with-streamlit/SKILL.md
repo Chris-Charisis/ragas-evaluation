@@ -48,7 +48,7 @@ Read the matching guide in full before writing the code.
 | Names for screen readers, colour not alone, the check before you say done | [accessibility.md](references/accessibility.md) |
 | `AppTest`, and driving the running page over HTTP | [testing.md](references/testing.md) |
 
-For the plan's next screens: **Setup** (forms) needs performance, session-state, selection-widgets and layouts; **Questions** (browsing, highlighted evidence, hand labelling) needs data-display, markdown and session-state; both need accessibility and testing.
+By screen: **Setup** (forms) needs performance, session-state, selection-widgets and layouts; **Questions** (browsing, highlighted evidence, hand labelling) needs data-display, markdown and session-state; both need accessibility and testing.
 
 **Anything else:** `.venv/bin/streamlit docs st.<command>` prints the signature and docstring of the installed version. Trust it over a guide and over memory.
 

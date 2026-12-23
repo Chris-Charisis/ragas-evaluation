@@ -1,4 +1,4 @@
-# Secrets — never commit (the old ragas_evaluation.py leaked keys; rotate them)
+# Secrets — never commit
 .env
 
 # Environments / caches

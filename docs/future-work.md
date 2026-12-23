@@ -14,7 +14,7 @@ An optional extension for after the whole pipeline is complete, built only if we
 - **Open design points:**
   - **Compare at equal context.** At a fixed top-k, bigger chunks win recall almost automatically. Use the budget-matched view (`retrieval.budget_tokens`, scaled per size) as the main comparison.
   - **A cap per size.** 1024 is above `max_tokens: 512`, and the schema rejects a target above the cap. Use something like 2× the size per sweep size.
-  - **Naming.** In one data dir, the extra chunk files and Weaviate collections need the size in their names, which `weaviate.collection_template` can't express yet. One data dir per size works today: an `extends` config with `paths.data_dir: data/size512` gets its own vectors and collections (see [configs for other experiments](development.md#configs-for-other-experiments)), but the report then covers one size per run.
+  - **Naming.** In one data dir, the extra chunk files and Weaviate collections need the size in their names, which `weaviate.collection_template` can't express yet. One data dir per size works today: an experiment made on the UI's [Setup screen](ui.md#the-setup-screen), or an `extends` config with `paths.data_dir: data/size512`, gets its own vectors and collections (see [configs for other experiments](development.md#configs-for-other-experiments)), but the report then covers one size per run.
   - **Weaviate memory.** Raise `GOMEMLIMIT` (see [setup.md](setup.md#weaviate-docker)).
 
 ## Citations in the RAG answers
@@ -25,11 +25,9 @@ Considered for `answer` and left out for now (decided 2026-10-11).
 - **What it would give, without the judge:** whether the answer cites a chunk that overlaps the evidence; combined with `evidence_shown`, which questions had the evidence but were answered from other chunks (distraction), and which were answered from a wrong chunk (e.g. report_16 for a report_15 question, the near-duplicate case of the pilot); the rank of the chunks actually used.
 - **Limits:** a 9B model's citations are approximate (wrong block, missing ones), so they are a diagnostic, not a headline metric; check ~20 by hand first. A prompt change re-asks every answer.
 
-## Random-context check of the abstention rule
+## The abstention checks as a stage option
 
-Not a stage (decided 2026-10-11). Run once by hand on 2026-10-21, in the trial that added the document titles and the setting rule (see [the findings](findings/evaluation.md#the-title-and-the-setting-rule-2026-10-21)): 250 questions answered from 5 random chunks of other documents abstained every time, under all three prompts tried.
-- **The sharper check** is the trial's other set: the top 5 bge-m3 chunks from other documents only, on-topic but from another study. The generator should refuse them unless another document holds the fact. It answered 17 of 250, 2 of them with another study's facts.
-- **As a stage option** (e.g. `chunkeval answer --check`, ~500 calls, ~10 min), both checks would test any later prompt change the same way. It would need its own output file next to the answers, and questions whose top `k_max` hold at least `top_k` chunks of other documents (about 2 in 3 on the full corpus).
+Two checks of the abstention rule were run once by hand on 2026-10-21: questions answered from random chunks, and from the closest chunks of other documents ([what they gave](findings/evaluation.md#the-title-and-the-setting-rule-2026-10-21)). As an option (e.g. `chunkeval answer --check`, ~500 calls, ~10 min) they would test any later prompt change the same way. It would need its own output file next to the answers, and questions whose top `k_max` hold at least `top_k` chunks of other documents (about 2 in 3 on the full corpus).
 
 ## A stratified Ragas sample
 

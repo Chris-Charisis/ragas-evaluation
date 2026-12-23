@@ -185,7 +185,7 @@ If the critic rejects too many good questions, [lower the threshold](qa.md#q-a-f
 The newest report of the experiment ([how it is made](report.md)). The screen only reads: every number is the report's own. The first time, it takes a few seconds to load.
 
 - **Warnings** come first: the report's own, such as too few questions, and one when the report is out of date.
-- **Differences:** choose a metric and a collection. Each bar is the difference between a way of chunking and the baseline, with its interval. **"higher" and "lower"** follow the report's [ranking rule](report.md); anything else is **"no difference shown"**, which doesn't mean that they are equal. "(few documents)" marks a difference that rests on a few documents. "Download CSV" gives the exact numbers.
+- **Differences:** choose a metric and a collection. Each bar is the difference between a way of chunking and the baseline, with its interval. **"higher" and "lower"** follow the report's [ranking rule](report.md#the-ranking-rule); anything else is **"no difference shown"**, which doesn't mean that they are equal. "(few documents)" marks a difference that rests on a few documents. "Download CSV" gives the exact numbers.
 - **Where the answers end up** (after `eval`): for each way of chunking, how many answers hold all of the facts, some or none, and how many times the model gave no answer, split by whether the evidence was found.
 - **Full report:** switch on "Show the full report" to read it here with its figures, or download it.
 - **All tables:** any table of the report, as a CSV.

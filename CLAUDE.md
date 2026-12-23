@@ -2,7 +2,7 @@
 
 A pipeline that compares chunking methods for retrieval: PDFs are parsed, chunked, embedded and indexed, questions are generated, and the answers are scored. One CLI command per stage (`src/chunkeval/cli.py`).
 
-Read [docs/development.md](docs/development.md) before changing code: package layout, import rules and how to add a stage option. Read [docs/testing.md](docs/testing.md) before writing or changing tests: what each test file covers and how to write new ones. The UI being built is described in [docs/ui-addition-plan.md](docs/ui-addition-plan.md).
+Read [docs/development.md](docs/development.md) before changing code: package layout, import rules and how to add a stage option. Read [docs/testing.md](docs/testing.md) before writing or changing tests: what each test file covers and how to write new ones. The UI is built; [docs/ui-addition-plan.md](docs/ui-addition-plan.md#still-to-do) lists what to check before `UI-dev` is merged.
 
 ## The finished study must stay valid
 
@@ -38,6 +38,7 @@ uv run pytest -m "not ollama and not openai and not gpu and not weaviate"    # o
 - **Docs:** `README.md` stays a short front page. Details go into `docs/`, one file per pipeline phase.
   - **Dated results** (what a run gave, trials, comparisons) go into `docs/findings/`. A stage's doc keeps a short reason with a link.
   - **`docs/testing.md`** has one line per test file. The details go into the test file's docstring.
-  - **`docs/ui.md`** is for people who use the UI. How it works inside goes into `docs/ui-internals.md`.
+  - **How one module works** goes into its docstring only. `docs/development.md` and `docs/ui-internals.md` have what several modules share, and the decisions behind it.
+  - **`docs/ui.md`** is for people who use the UI, `docs/ui-internals.md` for people who change it.
 - **Helper code** goes into `src/chunkeval/` as a stage or module, never into a `scripts/` folder.
 - **Chunking methods** are called fixed-size, sentence and section in prose and in the UI. The keys `character` and `recursive` stay in the config, code and data.

@@ -155,7 +155,7 @@ Go to **Run**. Your experiment is selected, with a row per stage. Click **Run** 
 | Stage | What it does | What to look at |
 |---|---|---|
 | `parse` | reads the text of each PDF, about 6 seconds each | The row names the PDFs that failed and then stays "partial". Go on without them, or replace them and run it again. The first run also downloads models. |
-| `audit` | looks for documents that would spoil the results | Open "Show log". Replace or remove a PDF that is garbled, not in English or a duplicate, then run `parse` and `audit` again ([each warning](rerun.md#82-audit-until-the-corpus-is-final)). |
+| `audit` | looks for documents that would spoil the results | Open "Show log". Replace or remove a PDF that is garbled, not in English or a duplicate, then run `parse` and `audit` again ([each warning](corpus.md#audit-audit)). |
 | `chunk` | cuts the documents in 6 ways: 3 methods, each with and without overlap | |
 | `embed` | turns the chunks into vectors, with two models | The first run downloads both, about 5.5 GB. |
 | `index` | loads them into Weaviate | |
@@ -211,4 +211,4 @@ Open **Results**. **Differences** compares each way of chunking with the simples
 | A stage stops because Ollama holds a model | `ollama stop <model>`, then run the stage again. |
 | A model is very slow | Another program uses the GPU, so part of the model runs on the CPU. Check `nvidia-smi` and `ollama ps`. |
 
-[More problems and their fixes](rerun.md#10-troubleshooting).
+[More problems and their fixes](setup.md#problems).

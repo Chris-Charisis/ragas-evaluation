@@ -164,4 +164,4 @@ Items 2.4 to 4.3 were built on a computer without the study's data and without t
 5. **A copy of the real data:** on the Setup screen, make an experiment with a data folder of its own from the study. Its documents and generated questions are copied, its kept questions are not ([why](ui.md#what-a-new-data-folder-takes-over)).
 6. **End to end and another subject:** checks 4 and 6 above. The prompt templates were never tried with a model.
 7. **Follow [getting-started.md](getting-started.md)** once with a few PDFs on another subject, up to the report; this also does check 6 above. Then remove its "Not tested end to end yet" note.
-8. **Merge `UI-dev` into `main`.** Then remove this section.
+8. **Merge `UI-dev` into `main`.** Then delete this file, the `build-item` skill and its two agents, `coder` and `reviewer` (decided 2026-12-24), and take the plan out of the comments in `src/` and out of `CLAUDE.md`. Two things move first: the backup check in step 2 of the skill, and [Left out](#left-out).

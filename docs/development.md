@@ -8,23 +8,7 @@ Module paths in these docs are relative to `src/chunkeval/`. The folders follow 
 src/chunkeval/
 ├── cli.py              entry point, one subcommand per stage, and `status` and `ui` (`uv run chunkeval …`)
 ├── status.py           `chunkeval status`: which stages are missing, partial, up to date, stale or unknown; reads only
-├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md), [inside](ui-internals.md)); needs the `ui` dependency group
-│   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
-│   ├── setup.py        the Setup screen's fields, what they make of a config, the data folder rule and the save; never imports streamlit
-│   ├── subject.py      an experiment's subject: its prompt files made from prompts/templates/, its query prompt, and the subject read back; never imports streamlit
-│   ├── reuse.py        what a new data folder takes over from the experiment it is made from, its preview, and the all-or-nothing save; never imports streamlit
-│   ├── saving.py       a save of both screens in a thread of its own: the buttons off meanwhile, its sidebar lines and outcome
-│   ├── setup_page.py   the Setup screen: draws only
-│   ├── run_page.py     the Run screen: draws only
-│   ├── questions.py    what the Questions screen reads of the kept and rejected questions and works out; only reads, never imports streamlit
-│   ├── labelling.py    hand labelling on the Questions screen: the sample matched with the question files, the labels read and saved (runs/<run_id>/qa_labels.csv), the agreement, the Run screen's warning before `eval`; never imports streamlit
-│   ├── questions_page.py the Questions screen: draws only
-│   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
-│   ├── results_page.py the Results screen: draws only
-│   ├── selector.py     the experiment selector of the screens
-│   ├── system.py       the system check (Weaviate and its start, Ollama, GPU, keys): read-only, never imports streamlit, weaviate, torch or ragas
-│   ├── system_panel.py the system check in the sidebar: draws only
-│   └── runner.py       launching and stopping stages, what is running, the launch records, the locked stages, new experiments, when a paid `eval` may start; never imports streamlit or ragas
+├── ui/                 `chunkeval ui`: the local web UI; needs the `ui` dependency group. Its modules: docs/ui-internals.md
 ├── core/               shared by every stage, no pipeline logic
 │   ├── schema.py       pydantic models of configs/*.yaml (`Config`) and REPO_ROOT
 │   ├── config.py       load_config (with `extends`) / save_config (guarded), secrets from .env (`load_secrets`; `read_secrets` without touching the environment, for the UI), collection_name
@@ -89,17 +73,14 @@ src/chunkeval/
 
 ### One stage at a time
 
-Two stages at once would compete for the one GPU and write to the same files, so `cli.main` takes a file lock (`core/lock.py`) and holds it until everything it does for the stage is over, the unloading of the Ollama models included: the GPU is free only after that.
-- **One lock for the runs folder:** `<runs_dir>/.lock`, so it covers every `run_id` under it. Every command takes it, also `report`, `export-ragas`, `remove-corpus` and `eval --dry-run`: each reads or writes files another stage may be changing. There is no option to skip it. **The one exception is [`chunkeval status`](#status)**: it is no stage, it writes nothing, and it is most needed while a stage runs, so it only looks at the lock (`lock.probe`) to say who holds it.
-- **It doesn't wait for a stage to end.** A second stage exits at once with code 1, no traceback, and names the stage that runs, its `run_id`, its start time and its process number. Wait for that stage to end, or stop it with Ctrl+C in its own terminal. The one pause: when the lock is taken, `stage_lock` tries once more after 0.05 s before it refuses, whatever the file holds. A reader's `lock.probe` holds the lock for an instant, and the file can't tell that from a stage: after a kill it still holds the dead stage's details, and a stage that has just taken the lock hasn't written its own yet. A real refusal therefore takes 0.05 s longer.
-- **A refused stage writes nothing:** no run folder, no log file, no progress file (the running stage's stays as it is), no change to the run's `config.yaml` or `config_history/`, also with `--accept-config`. The refusal goes to the console only. The lock comes after the config, the secrets and the options are checked, and before anything is written.
-- **The OS releases it** (`fcntl.flock`) when the process ends, on a kill too, so there's never a stale lock to delete. Success, failure, Ctrl+C and the config guard's refusal all release it.
-- **The file is for the message only.** While a stage runs it holds one JSON object, `{"stage", "run_id", "pid", "started"}`, and it is emptied before the lock is released. It is never deleted: a locked file that is deleted lets two processes each lock a different file of the same name. The lock alone decides: what a killed stage left behind is overwritten, and a file that is empty, half written or not that object while the lock is held gives the same refusal, only without the name.
-- **Reading who holds it:** `lock.probe(cfg)` returns `(held, details)`: `(False, None)` when nobody holds it (also without a lock file, which it never creates), `(True, details)` for a stage that wrote its details, `(True, None)` for a held lock whose details can't be read. It opens the file read-only and takes a shared lock for an instant. [`progress.read`](#progress) uses it.
+Two stages at once would compete for the one GPU and write to the same files. So `cli.main` takes a file lock and holds it until the stage and the unloading of its models are over (`core/lock.py`; its docstring has the details).
+- **One lock for the runs folder,** `<runs_dir>/.lock`, so it covers every `run_id` under it. Every command takes it, also `report`, `export-ragas`, `remove-corpus` and `eval --dry-run`: each reads or writes files another stage may be changing. **The one exception is [`chunkeval status`](#status),** which writes nothing and only looks at who holds the lock (`lock.probe`).
+- **A second stage is refused at once** (exit code 1), and the message names the stage that runs, its `run_id`, its start time and its process number. The refused stage writes nothing: no run folder, log or progress file, and no change to `config.yaml`, also with `--accept-config`. Wait for the other stage, or stop it with Ctrl+C in its own terminal.
+- **There is never a stale lock to delete:** the OS releases it when the process ends, on a kill too. Don't delete the file: two processes could then each lock a different file of the same name.
 
 ### Progress
 
-A stage reports how far it is, so the UI and `chunkeval status` can show it and the time left, and so the command line isn't silent for hours (`answer` once logged nothing for 2h36m). `core/progress.py` does it with two calls, in the stage's own thread:
+A stage reports how far it is, so that the UI, `chunkeval status` and the log can show it and the time left. Two calls do it, in the stage's own thread:
 ```python
 from chunkeval.core import progress
 
@@ -109,19 +90,9 @@ for item in todo:
     progress.advance()                  # one more; advance(n) for n
     progress.advance(skipped=True)      # one that needed no work: cached, up to date, nothing left to ask
 ```
-Both do nothing when no stage is tracked, so a stage function called directly (a test, a notebook) is unchanged, and no stage's `run` takes a parameter for it. Only `cli.run_stage` tracks a stage (`progress.track`), from right after the log file opens, for every command.
+Both do nothing when no stage is tracked, so a stage function called directly (a test, a notebook) is unchanged. Only `cli.run_stage` tracks a stage.
 
-**The file** `runs/<run_id>/stages/<stage>.json`, one JSON object, written atomically, replaced by each new invocation of the stage:
-- `stage`, `run_id`, `pid`;
-- `status`: `running`, `done`, `failed` (an exception, or `CheckFailed`; `error` is `"<ExceptionType>: <message>"` and the traceback stays in the log), `stopped` (Ctrl+C, also during the guard check) or `refused` (a guard objected and there was no `--accept-config`; `error` is the refusal text);
-- `started`, `updated`, `ended`: local time to the second, like the lock's `started`; `ended` is null while running;
-- `log`: the absolute path of this invocation's log file;
-- `step`, `done`, `skipped`, `total`, `step_started`: the current step (`null`, 0, 0, 0, `null` before the first one). A count past its total raises the total, since a total can be an estimate. **`skipped` is how many of the `done` units needed no work** (a PDF already parsed, a document with nothing left to ask, a collection already up to date). They count in `done`, so the bar is true, but a resumed stage gets through them in almost no time, so they must stay out of the rate. **A reader that estimates the time left uses** `(now - step_started) / (done - skipped) * (total - done)`, and says it isn't known yet while `done == skipped`. Without it a resumed `gen-qa` with 100 of 150 documents done would announce 2 minutes where about 96 remain;
-- `error`: null, or the text above.
-
-**How often:** the start, a new step (which replaces the counts of the one before) and the end are written at once. A count reaches the file within a second (`progress.WRITE_EVERY`), and the file is written at most once in that time: `advance` writes when the last write is that old, and otherwise a small daemon thread of the tracker writes the held-back count when the second is up, also when no further `advance` comes (a stage that goes on to eval's cosines or filter-qa's de-duplication after its last unit, or a resumed one that advances 100 finished documents in a third of a second). The stage never waits for it: the thread only counts down, and the stage at most waits for a write in progress, a few hundred bytes. The thread is woken and joined when the stage ends, however it ends. About every 5 minutes (`progress.LOG_EVERY`) `advance` also logs `answer: answers 1234/5000 (25%), 12m34s in this step, ~37m42s left`, with the same time left as above, or `time left not known yet` until a unit with work is done. A file that can't be written, because the disk is full or the `stages/` folder can't be made, is one warning in the log, and the stage goes on.
-
-**Reading it:** `progress.read(cfg, stage)` returns the record, or `None` when there is none. It only reads, and it doesn't believe `running` on its own: a killed stage can't write that it died, so a `running` record counts only while the lock is held and its details name the record's pid (a held lock with unreadable details counts as held). Otherwise it returns the record as `stopped`, with the error "the process ended without recording why (killed, out of memory, or the machine stopped)". That also covers a `running` file left behind while another stage holds the lock now. A stage that ends normally between the read of its file and the test of the lock has written its end first, so when the lock isn't the record's, `read` reads the file once more and judges what it finds now (a stage that ended is `done`, not `stopped`).
+**The file** is `runs/<run_id>/stages/<stage>.json`: the stage's status (`running`, `done`, `failed`, `stopped` or `refused`), its times, log, step, counts and error. Its fields, when it is written and how the time left is worked out are in the docstring of `core/progress.py`. **Read it only with `progress.read(cfg, stage)`:** a killed stage can't write that it died, and `read` tells by the lock.
 
 **What each stage counts:**
 
@@ -138,58 +109,29 @@ Both do nothing when no stage is tracked, so a stage function called directly (a
 
 **Adding it to a new loop:**
 1. Call `progress.step(name, total)` once the total is known and before the first unit of work, after the stage's early checks, so a refused stage doesn't start a step. Compute the total from what the stage will really do (the todo list), not from what exists.
-2. Call `progress.advance()` once per unit, in the stage's own thread, after the unit's work, on every path through the loop (a `continue` that skips the unit still counts it, when the total includes it). A unit that needed no work (it was cached or up to date) is `progress.advance(skipped=True)`: it counts as done, but stays out of the time left. A unit that failed was work.
+2. Call `progress.advance()` once per unit, after the unit's work, on every path through the loop (a `continue` that skips the unit still counts it, when the total includes it). A unit that needed no work is `progress.advance(skipped=True)`: it counts as done, but stays out of the time left. A unit that failed was work.
 3. For LLM requests, don't call it yourself: pass `progress=True` to `ChatLLM.chat_many`, which counts each finished request (failed ones too) after `on_result`. The default is `False`, so a batch that is only a part of a step (`gen-qa` asks one per document) doesn't count.
 4. Don't split or re-batch a call to get finer progress when its batch composition can change the result: the embeddings of the finished study must stay identical.
 
 ### Status
 
-`uv run chunkeval status [--config configs/default.yaml] [--json] [-v]` says, for each stage, whether its output is **missing, partial, up to date, stale or unknown**, judged against the files on disk now (`status.py`; the JSON is what the UI's Run screen reads). It checks every stage from `parse` to `report`, and lists them in pipeline order (`status.CHECKS`).
-
-**What it never does:** it is no `cli.Stage` (not in `cli.STAGES`), so none of [what the CLI does around every stage](#the-cli) happens for it. It creates and writes nothing, anywhere: no lock file, run folder, log file, progress file, `config.yaml`, data record or cache. It doesn't take the lock ([why](#one-stage-at-a-time)), so it works while a stage runs, and it reads files that stage may be changing. It doesn't check secrets: a missing key only makes the check that needs it `unknown`. Logging goes to stderr; with `--json`, stdout holds one JSON object and nothing else. The exit code is 0 whatever the states, and a config that can't be loaded fails as it does for a stage. It checks every corpus of the config (no `--corpus`).
-
-**A stage's state comes from its items** (documents, files, collections):
+`uv run chunkeval status [--config configs/default.yaml] [--json] [-v]` says, for each stage from `parse` to `report`, whether its output is up to date, judged against the files on disk now. The UI's Run screen reads its JSON.
 
 | State | When |
 |---|---|
-| `up_to_date` | every item is |
-| `stale` | any item is: it was made from other inputs or settings than the ones on disk now |
-| `unknown` | none is stale, and any item can't be judged: Weaviate is down, nothing recorded how it was made, or the check itself failed |
+| `up_to_date` | every item (document, file or collection) is |
+| `stale` | an item was made from other inputs or settings than the ones on disk now |
+| `unknown` | none is stale, and an item can't be judged: Weaviate or Ollama is down, nothing recorded how it was made, or the check itself failed |
 | `missing` | nothing is there |
 | `partial` | the rest: a mix of up to date and missing, or a collection built with `--limit` |
 
-Each stage is judged against its inputs as they are, not as they would be after an upstream stage re-runs: a stale `parse` doesn't make `chunk` stale. A check that raises makes only its stage `unknown`, with `"<ExceptionType>: <message>"` as the detail (the traceback is in the log with `-v`), and the others are still checked.
+- **It only reads.** It creates and writes nothing anywhere, takes no lock and needs no secrets, so it works while a stage runs. The exit code is 0 whatever the states.
+- **Each stage is judged against its inputs as they are,** not as they would be after an earlier stage ran again: a stale `parse` doesn't make `chunk` stale.
+- **What a check compares** is in the docstring of its function, `check_<stage>` in `status.py`. The module's docstring has the rules they share, such as when Ollama is asked for a model's digest.
+- **Two limits:** a `gen-qa` that stopped in the middle of a document shows only in its last-run line, and `eval` is checked on one row per setup. `chunkeval eval --dry-run` names every call it would pay for.
+- **`index`** can take up to 30 s when Weaviate accepts the connection but never answers, the client's own timeout.
 
-**What each check compares:**
-
-| Stage | Items | Up to date when | Stale when |
-|---|---|---|---|
-| `parse` | each PDF of each corpus | `parsing._is_up_to_date` holds for its JSON | the PDF or a setting that decides the document changed; a JSON whose PDF is gone (`parse` deletes it). A corpus folder that is missing or has no PDFs is missing. The PDFs that failed in the last parse (`_failures.jsonl`) are a detail only |
-| `audit` | `runs/<run_id>/audit.json` | nothing it read is newer | a parsed document or `_failures.jsonl` is newer than it, it doesn't cover every configured corpus, or a document it covers is no longer parsed (file times only show what is new). It records nothing of what it read, so file times decide |
-| `chunk` | each chunk file of each corpus | the record next to the files (`_settings.yaml`) matches `chunking`, and the documents are the parsed ones | a `chunking` setting differs (named), a parsed document is newer than the oldest chunk file, the documents in the chunk files aren't the parsed ones, or **the last `chunk` run didn't finish**: a finished run writes `_size_stats.json` after every variant, so a chunk file newer than it (or no such file) is the work of a stopped run, and a chunk file older than the record was made under the previous settings (`chunk` writes the record before its first variant and leaves an unchanged one alone). Only strictly newer or older counts, so files that share a time are fine. `unknown` when no record says how they were made (the finished study's chunks predate it) or it can't be read |
-| `embed` | each (embedder, corpus, variant) | `embedding.is_cached` holds | other settings than the embedder's (named), or the chunk file changed since, or its `.json` can't be read. Missing when the `.npy`, its `.json` or the chunk file is absent |
-| `index` | each (corpus, method, overlap) collection | its stored provenance equals `indexing.provenance` of the chunk file | the provenance differs (the keys that differ are named), none is stored, the chunk file is gone, or the collection has another number of objects than the provenance's `n` (an interrupted `index`: it writes the provenance when it creates the collection, before it inserts, and a re-run refuses until `--recreate`). Built with `--limit N` is `partial`. No vectors are loaded and `verify_collection` isn't called: the provenance and one count query |
-| `gen-qa` | each document `generation.select_docs` picks, per corpus | `raw.provenance.json` holds the document's text hash, and its corpus's settings equal `generation.provenance` now | its corpus has Q-A records (`raw.jsonl`, `gen_dropped.jsonl`) without the provenance file or without settings recorded for it, its recorded settings differ (the changed lines are named, with the `--recreate` command that starts over), a document was re-parsed since (its text hash differs) or its parsed file is gone. A recorded document the selection no longer picks (`qa.docs_per_corpus` lowered) counts as one more item when it changed or is gone, since `filter-qa` refuses it. A selected document with no hash is not asked yet: `missing`, or `partial` next to done ones. A corpus with no parsed document and no record is `missing` |
-| `filter-qa` | each corpus | it has lines in `filtered.jsonl` or `rejected.jsonl`, its recorded settings (`filtered.provenance.json`) equal `filtering.filter_settings` now, and its pairs in `raw.jsonl` are the ones filtered | the recorded settings differ (named), the record can't be read, or `raw.jsonl` has pairs that weren't filtered or lacks filtered ones (`gen-qa` ran since, as `carry_over` warns; `filtering.unfiltered_pairs`), **or a pair of the same id holds something else** (`gen-qa --recreate` with another prompt or model gives the same ids, since a unit's id comes from its document, and `filtered.jsonl` would keep the old questions; every field of the pair is compared but `meta["filter"]`, which `filter-qa` adds, and the first ones named). No settings recorded for the corpus (the finished study predates the record) is `unknown`, and stale wins over unknown, as for `chunk`. A corpus with no line is `missing`. The summary also counts the questions kept. The three files are read and hashed pair by pair (0.16 s for the finished study's 7420 lines, whose `raw.jsonl` equals what was filtered) |
-| `retrieve` | each retrieval file (retriever, corpus, variant: the config's embedders and the two baselines), and the metrics table | its stored provenance equals `retrieval.file_provenance` for the chunk file and the questions now, and the table is not older than the files | the provenance differs (the keys that differ are named: chunk file, questions, `k_max`, query prompt, mode), can't be read, or the chunk file is gone. The table is stale when it is strictly older than a retrieval or provenance file (`retrieve` writes the table last, so the last run didn't finish) or has no retrieval file behind it, and missing when absent (parquet or its .csv). Weaviate and the embedders aren't touched. No question set (`filtered.jsonl`) is `missing`: nothing to retrieve |
-| `answer` | each answer file (corpus with questions, setup: the variants and the gold passage) | `ragas_eval.answer_file_problem` finds none (the rule `eval` applies, written once), and the generator's Ollama digest is the recorded one | other questions, retrieval, `top_k`, document titles or answer prompt, another generator (its differing settings are named), or another digest. Missing without the file or its provenance |
-| `eval` | each corpus's rows in `ragas/per_question.parquet` (or .csv) | the rows are the current Ragas sample, `details.jsonl` has a line for each with the question, reference, response and chunk ids now, and the judge probe agrees | the answer files are stale (`load_corpus_answers` refuses them), the rows aren't the sample (another `ragas.sample_per_corpus`), `details.jsonl` is absent, unreadable or differs, or the probe finds other judge settings or a call the cache lacks. A table `eval --pilot N` wrote (`ragas_summary.json` records `pilot`) whose rows are the sample of N questions is `partial`: the pilot applies only to the corpora given to `--corpus`, so another corpus must hold the full sample. A table of a smaller `ragas.sample_per_corpus` that no pilot made is `stale`, as `chunkeval report` refuses it; so is a `ragas_summary.json` that can't be read (a missing one records no pilot). No table, or no rows of the corpus: `missing`. Only the key columns of the table are read |
-| `report` | `runs/<run_id>/reports/latest` | `latest/report.md` (the last file `report` writes) is not older than any input | the report is missing a file it needs (the retrieval table, `filtered.jsonl`, the primary embedder's retrieval files and the chunk files, `details.jsonl` once the Ragas table exists), or an input is strictly newer (named, at most 5). The optional inputs (the provenance files, the summaries, the Ragas table and cost, `_size_stats.json`) count only when they are there. The parsed documents and the other stages' own outputs are not inputs: each stage has its own line. A dangling `latest` or only a `.tmp` folder is `missing` |
-
-`index` needs Weaviate: without the key, or when the connection fails, it is `unknown`. The weaviate client's own timeouts apply, unchanged: a stopped server refuses the connection at once (0.02 s measured), one that can't be reached waits for the 5 s connect timeout, and one that accepts the connection but never answers for the 30 s read timeout of a GET.
-
-**Ollama.** What `gen-qa`, `filter-qa`, `answer` and an Ollama judge record includes the pulled model's digest (`ollama_model_digest`), so the checks ask Ollama for it, and only then:
-- for a role whose provider is `ollama` (a role on OpenAI records no digest, and Ollama is never asked);
-- once per model in one `status` call (`status._Session`, which `collect` makes and drops, so nothing is remembered between calls), and for no model again once the server failed to answer;
-- only while nothing else in the record differs: a `gen-qa` or `filter-qa` corpus whose recorded settings differ, or an `answer` file that `answer_file_problem` finds out of date, is `stale` without asking (the differences are named), so an unreachable host costs no timeout for it. This is decided item by item and covers the settings only: `gen-qa` still asks for a corpus whose settings match but whose documents were re-parsed or are gone, and `filter-qa` for one whose settings match but whose `raw.jsonl` pairs differ.
-
-When the digest can't be had (no `OLLAMA_BASE_URL`, the server unreachable, the model not pulled), that digest is left out of the comparison on both sides. If everything else agrees, the item is `unknown` and the detail says why (`Ollama not reachable at <url> (ConnectionError)`, or the not-pulled message); if something else differs it is `stale` as above. A known digest that differs is `stale` (the model was pulled again). The model on the server is not otherwise changed or loaded.
-
-**The eval probe.** `eval` would pay to judge a row whose calls aren't cached, and judging every row of the finished study takes 12 s even from the cache, so the check never judges every row, and never builds a `Judge` or a client (no network): it makes the line of `details.jsonl` again for the **first row of each setup**, per corpus, from the judge cache alone (`CachedJudge`, with `ragas_eval.judge_settings`, which are part of every call's key, so one row per setup shows a changed judge setting or digest), and compares it with the stored line. The cache is read once for all corpora. **Limit:** a call missing from the cache for a row the probe doesn't look at is not seen; `chunkeval eval --dry-run` names every call it would pay for, and a table left by an `eval` that paid and crashed before writing doesn't show either.
-
-**The `gen-qa` limit.** A run stopped in the middle of a document, or units lost to API errors, show nothing: the text hash of a document is recorded when it starts, and how many units a document should give needs the tokenizer. The stage's last-run line shows the stop.
-
-**The JSON:**
+**The JSON** is the only thing on stdout with `--json`; the log goes to stderr:
 ```
 {"run_id", "config", "data_dir",           # paths as `config.shown_path` gives them
  "checked": "2026-12-14T10:00:00",         # local time, to the second
@@ -198,21 +140,14 @@ When the digest can't be had (no `OLLAMA_BASE_URL`, the server unreachable, the 
  "warnings": ["can't read the lock: …", …],                       # [] normally; one line for each run-level read that failed
  "stages": [{"stage", "state", "summary", "details", "last_run"}, …]}
 ```
-`summary` counts the items that are up to date (`"4 of 300 documents"`). `details` has one line per corpus and kind of problem, naming at most 5 items and "…" for the rest; it is empty when the stage is up to date. `last_run` is `progress.read(cfg, stage)`: the stage's last invocation, a dead "running" one as `stopped` ([progress](#progress)), or null. **`warnings`** is what tells a read that failed from "nothing there": `running` and `config_changes` are also null when the lock is free or the run has no `config.yaml`, so when `lock.probe` or `config.check_config` can't read their file, the field stays null and a line says what couldn't be read and why. The same for a stage's `last_run`, which `progress.read` also gives as null for a progress file that is there and can't be read (cut off, not a JSON object, no permission; it never raises for its own file), so when it gives null status looks at the file itself; the line names the stage, and a stage that never ran gets none. `progress.read` raises only when it needs the lock for a "running" record and the lock file can't be opened, which is a warning too. The text output has the same, one line per stage with its details and its last run indented under it:
-```
-run smoke, config configs/smoke.yaml, data data/smoke, checked 2026-12-14 18:29
-parse  partial     4 of 300 documents
-    papers: 148 of 150 PDFs not parsed: paper_100.pdf, paper_101.pdf, paper_102.pdf, paper_103.pdf, paper_104.pdf, …
-    last run: done 2026-12-14 10:02, took 1m04s
-```
-A running stage shows its step and the time left, as [progress](#progress) defines it, and each warning is a `warning:` line under the run line. A record of the wrong types never crashes the text.
+A read that failed leaves its field null, which is also what "nothing there" looks like: only `warnings` tells the two apart.
 
-**Adding a check:** write `check_<stage>(cfg, secrets) -> status.Check` and add it to `status.CHECKS`, in pipeline order (`tests/test_status.py` checks the order against `cli.STAGES`). Import a heavy stage module (one that imports weaviate or ragas) inside the check, so a check that isn't reached doesn't pay for it. A check applies the stage's own rule, not a copy of it: where the rule sat inside a function that also does work, the rule became a function of the stage's module that the stage calls too (`ragas_eval.answer_file_problem` and `answer_inputs`, `filtering.unfiltered_pairs`, and the `ask` argument of `filtering.critic_settings` and `ragas_eval.judge_settings`), with no change to what the stage writes or says.
+**Adding a check:** write `check_<stage>(cfg, secrets) -> status.Check` and add it to `status.CHECKS`, in pipeline order (`tests/test_status.py` checks the order against `cli.STAGES`). Import a heavy stage module (one that imports weaviate or ragas) inside the check, so a check that isn't reached doesn't pay for it. A check applies the stage's own rule, not a copy of it: where the rule sits inside a function that also does work, make it a function of the stage's module that the stage calls too, as `ragas_eval.answer_file_problem` and `filtering.unfiltered_pairs` are.
 
 ### The guard on a run's config
 
 A stage under a `run_id` that already recorded a config compares the two before any work (`config.check_config`, the first half of `config.save_config`). When a setting that can change a result differs, the stage **refuses**: it exits with code 1, names each changed key (`qa.critic_min_score: 4 -> 3`), and writes the refusal to the log. Otherwise the stages would replace the run's results with ones made under the new settings, without asking: `filter-qa` rewrites the question set, `retrieve` redoes stale files, `answer` and `eval` rewrite their tables. Two ways on:
-- **A new experiment:** bump `run_id`. The old run stays as it was.
+- **A new experiment:** give it [a config of its own](#configs-for-other-experiments) with another `run_id`. The old run stays as it was.
 - **A change to this run:** re-run with `--accept-config`. The old record moves to `runs/<run_id>/config_history/config_<when it was replaced>.yaml`, so the run folder keeps every config its results were made under.
 
 What doesn't count as a change, and is only logged:
@@ -227,9 +162,9 @@ Its data folder was built before [the data folder's guard](#the-guard-on-the-dat
 
 ### The guard on the data folder
 
-The guard on a run's config protects one `run_id`. But the parsed documents, chunks, vectors and questions live in `paths.data_dir`, which every `run_id` with that data dir shares: a config with a new `run_id` and 512-token chunks passes that guard, and `chunk` would silently replace the finished study's chunks. So `parse`, `chunk`, `embed` and `filter-qa` also compare, before any work (`cli.run_stage`, `core/data_record.py`), the settings that built the output they would replace with the config's, and **refuse** when they differ: exit code 1, no traceback, the folder, the run that built it (when the record names it) and each changed key (`chunking.target_tokens: 256 -> 512`), in the console and the log. `index` and `gen-qa` already refuse until `--recreate`; the later stages write under `runs/<run_id>/` only. Two ways on:
+The guard on a run's config protects one `run_id`. But the parsed documents, chunks, vectors and questions live in `paths.data_dir`, which every `run_id` with that data dir shares: without a second guard, a new `run_id` with 512-token chunks would silently replace the finished study's chunks. So before any work, `parse`, `chunk`, `embed` and `filter-qa` also compare the settings that built the output they would replace with the config's. They **refuse** when these differ: exit code 1, with the folder, the run that built it and each changed key (`chunking.target_tokens: 256 -> 512`). `index` and `gen-qa` have a check of their own and refuse until `--recreate`; the later stages write under `runs/<run_id>/` only. Two ways on:
 - **A new experiment:** give it a data folder of its own, `paths.data_dir` ([configs for other experiments](#configs-for-other-experiments)).
-- **A change to this data folder:** re-run with `--accept-config`, which replaces the output. It is the same flag as the run's guard and clears both, so when both differ, one refusal names both changes: nobody accepts a replacement they weren't shown. A refused stage writes no `runs/<run_id>/config.yaml` either, which would make the run's guard refuse the corrected config, the one with its own `paths.data_dir`.
+- **A change to this data folder:** re-run with `--accept-config`, which replaces the output. It is the same flag as the run's guard, and one refusal names the changes of both, so nobody accepts a replacement they weren't shown.
 
 **What each stage records and compares:**
 
@@ -238,16 +173,14 @@ The guard on a run's config protects one `run_id`. But the parsed documents, chu
 | `parse` | `data/parsed/<corpus>/_settings.yaml` | everything under `parsing` except `skip_section_titles` (only `gen-qa` reads it) and another corpus's `body` rule; plus `paths.corpora.<corpus>`, because `parse` deletes the parsed JSON of every document whose PDF isn't in that folder | any `*.json` in the folder |
 | `chunk` | `data/chunks/<corpus>/_settings.yaml` | everything under `chunking` | any `*.jsonl` in the folder |
 | `embed` | the `.json` next to each `.npy`, which records its `settings` already | those `settings` against the embedder's, for each file this call would write (selected corpora × the config's variants × selected embedders) | the `.npy` |
-| `filter-qa` | `data/qa/filtered.provenance.json`, by corpus (`filter_settings`) | the whole record, the critic's Ollama digest included | each selected corpus with a line in `filtered.jsonl` or `rejected.jsonl` |
+| `filter-qa` | `data/qa/filtered.provenance.json`, by corpus | the whole record, the critic's Ollama digest included | each selected corpus with a line in `filtered.jsonl` or `rejected.jsonl` |
 
-- **The record of `parse` and `chunk`** is the whole resolved config, as `config.yaml` holds it, so a refusal can name the run that built the data. It sits inside the corpus's folder, so `cp -a data/parsed data/size512/` carries it and `remove-corpus` removes it; it isn't a `*.json`, which the stages read as documents. The stage writes it itself, per corpus, after its own early checks and right before it changes anything in that folder: a first run stopped by Ctrl+C resumes without `--accept-config`.
-- **A setting under those sections that isn't listed as an exception counts,** so a new one is guarded by default. A setting the code added or removed since the record was written is only logged, as in the run's guard. Only settings are compared, not inputs: new PDFs, an edited `titles.csv` or a Docling upgrade pass.
-- **Outputs without a record,** or with one that can't be read, are refused the same way, once: the message says nothing recorded how they were built, and that if this config built them, one `--accept-config` is enough. The stage then writes the record. A folder without such output has nothing to protect, whatever its record says.
-- **A record that already holds the config's settings is left as it is,** so it keeps naming the run whose settings built the folder. A run that shares the data folder under the same settings (a new `run_id` with another retrieval mode, say) leaves it alone, and a later refusal names the run the data belongs to, not the last one that passed.
-- **`embed` re-embeds without asking** a chunk file that changed under the same settings (`chunk` guarded that change) and a `.npy` without its `.json` (an embed that was interrupted: the `.json` is removed first and written last). The refusal has one line per corpus and setting (`embedding.models.qwen3_06b.revision: "97b0…" -> "0000…"`), not one per variant.
-- **`filter-qa` asks Ollama** for the critic's digest, which is part of the settings, but only when a corpus has a record to compare. If Ollama can't be reached, or the critic model isn't pulled, the stage exits with code 1 and says so before anything is written, also with `--accept-config`: it never goes on unchecked.
-- **A `filtered.provenance.json` that can't be read** (bad JSON, or not the expected mapping) stops `filter-qa` the same way, for every `--corpus` and also with `--accept-config`: the stage reads it only after it has replaced `filtered.jsonl` and `rejected.jsonl`, and would stop there. The message names the file. Fix it, or remove it: the corpora with lines are then refused once as having nothing recorded, and one `--accept-config` records them (the settings recorded for the corpora it carries over are lost with the file).
-- **Called from Python, a stage is unguarded,** as before: the guard is the CLI's (`cli.Stage.data_guard`, a function called like `run` that returns the changes).
+- **Only settings are compared, not inputs:** new PDFs, an edited `titles.csv` or a Docling upgrade pass. A new setting under those sections is guarded by default.
+- **Output without a record,** or with one that can't be read, is refused once: "nothing recorded how its output was built". If this config built it, one `--accept-config` is enough, and the stage writes the record.
+- **`filter-qa` needs Ollama for this check,** when a corpus has a record to compare. If it can't be reached, or `filtered.provenance.json` can't be read, the stage stops before it writes anything, also with `--accept-config`. Fix the file or remove it; without it, each corpus is refused once as above.
+- **Called from Python, a stage is unguarded:** the guard is the CLI's (`cli.Stage.data_guard`).
+
+How the records are written and compared is in the docstring of `core/data_record.py` and in each stage's `data_changes`.
 
 ## Configs for other experiments
 
@@ -309,7 +242,7 @@ paths:
   corpora: {papers: null, reports: null, theses: "data/corpora/theses"}
 parsing: {body: {papers: null, reports: null}, title_overrides: null}
 ```
-Run every stage with `--config` on it. It gets its own question set (its own generator, critic and thresholds if wanted), its own labelling sample and its own report. It shares the Weaviate server (under its own collection names), Ollama, the GPU and the LLM caches.
+With more than 150 PDFs, also raise `qa.docs_per_corpus`, or `gen-qa` uses a seeded sample of them. Run every stage with `--config` on it. It gets its own question set (its own generator, critic and thresholds if wanted), its own labelling sample and its own report. It shares the Weaviate server (under its own collection names), Ollama, the GPU and the LLM caches.
 
 **3. A new corpus with some or all of the existing ones.** Keep `data/`, so the corpora share one question set, made the same way:
 1. Add the corpus to `paths.corpora` (a `parsing.body` rule is optional). Give its files their own prefix: question ids are `<doc_id>:<unit_id>`, so `parse` refuses a document id another corpus already has.
@@ -335,8 +268,6 @@ uv run chunkeval eval $C --dry-run       # then without --dry-run: paid, capped 
 uv run chunkeval report $C
 ```
 The character window is calibrated on these few documents, so their chunks differ a little from the full corpus's.
-
-**A `data/smoke/` made before [the data folder's guard](#the-guard-on-the-data-folder)** (the one of 2026-10-28) has no record for `parse` and `chunk`: `parse $C --limit 2` and `chunk $C` each ask once, with "nothing recorded how its output was built", and one `--accept-config` takes the output as built by `configs/smoke.yaml` as it is and records it (both corpora, in `data/smoke/parsed/` and `data/smoke/chunks/`). `embed $C` and `filter-qa $C` ask nothing: the vectors' settings and `filtered.provenance.json` match the config, `filter-qa` unless Ollama's digest of the critic model changed since (a re-pulled tag), which it names. The run's own `runs/smoke/config.yaml` has nothing to object to. A smoke folder made by this code asks nothing.
 
 To start over, delete `data/smoke/` and `runs/smoke/`. The next `index` then refuses the old `Smoke_*` collections, which were built from other chunks, until you run it with `--recreate`.
 
@@ -368,9 +299,7 @@ How to run the tests, what each test file covers, and how to write new ones: [te
 
 ## Dependencies
 
-- **Declared directly** (2026-10-12): `numpy`, `pandas`, `pyarrow`, `scipy` and `tabulate`, which `analysis/` imports and which came only through other packages before. They were added with `uv add --no-sync` and installed with `uv sync --inexact`, which kept the extra CUDA libraries.
-- **Installed with uv:** all the pipeline libraries, plus pytest in the dev group, plus `chunkeval` itself in editable mode. **Streamlit** is in its own group, `ui` (`uv run --group ui chunkeval ui`), which the `dev` group includes, so `uv sync` installs it and the offline tests run the UI's tests instead of skipping them. Adding it (2026-12-19) added 9 packages to `uv.lock` and changed none of the installed ones.
-  - **On a fresh clone,** run `uv sync`.
-  - **On the existing `.venv`,** use `uv sync --inexact`. It also holds packages that aren't in the lockfile (CUDA 12 libraries left over from the torch upgrade), and a plain `uv sync` would uninstall them.
-- **ragas** is still 0.2.15. Upgrading changes its API, so read the migration notes first. `eval` uses its prompts, parsers and scoring code directly, and caches every judge call under the Ragas version, so an upgrade re-asks (and re-pays) every call; `tests/test_ragas_eval.py` checks the stage still matches Ragas' own metrics. Ragas 0.2.x sends usage data to its developers unless `RAGAS_DO_NOT_TRACK` is set: `ragas_eval.py` sets it before importing ragas.
-- **Ollama** serves the local LLMs. It's a system service, not a Python package; the code reaches it with the `openai` client.
+- **Installed with uv:** the pipeline's libraries, `chunkeval` itself in editable mode, and pytest in the `dev` group. **Streamlit** is in a group of its own, `ui`, which `dev` includes, so `uv sync` installs it and the offline tests run the UI's tests instead of skipping them.
+- **On a `.venv` with packages that aren't in the lockfile** (the desktop's still has CUDA 12 libraries from the torch upgrade), use `uv sync --inexact`: a plain `uv sync` would uninstall them.
+- **ragas** stays at 0.2.15. Upgrading changes its API, so read the migration notes first. `eval` uses its prompts, parsers and scoring code directly, and caches every judge call under the Ragas version, so an upgrade asks and pays for every call again; `tests/test_ragas_eval.py` checks that the stage still matches Ragas' own metrics. Ragas 0.2.x sends usage data to its developers unless `RAGAS_DO_NOT_TRACK` is set: `ragas_eval.py` sets it before importing ragas.
+- **Ollama** serves the local LLMs. It's a system service (or [a container](setup.md#moving-ollama-to-docker-optional)), not a Python package; the code reaches it with the `openai` client.

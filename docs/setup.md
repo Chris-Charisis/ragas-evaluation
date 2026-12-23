@@ -2,7 +2,7 @@
 
 The two local services the pipeline needs: Ollama for the three local LLMs, Weaviate for the 12
 collections. To install them step by step, follow [getting-started.md](getting-started.md#2-install); this
-file explains the settings.
+file explains the settings, and lists [the problems](#problems) you can meet in any stage with their fixes.
 
 ## Local LLMs (Ollama)
 
@@ -31,7 +31,7 @@ Ollama runs as a system service here (version 0.40.6, upgraded from 0.30.4 on 20
 - **How the Q-A generator was chosen** (Gemma 4 over Qwen, 2026-10-19): a pilot on the same ~100 dev units, comparing the share of evidence quotes that can be located, the share of pairs the critic accepts, and tokens per second ([findings](findings/questions.md#how-the-generator-was-chosen)). Repeat it this way before switching generators.
 
 **Running notes:**
-- **One model on the GPU at a time.** Ollama keeps a model loaded for 5 minutes after its last request, and the next model or the embedders would then be pushed onto the CPU. So the CLI unloads a stage's models when the stage ends, even when it fails, and `embed` and `retrieve` refuse to start while Ollama holds a model. After a test stopped with Ctrl+C or a manual `ollama run`, unload it yourself with `ollama stop <model>`. `embed` checks this itself: before loading each embedder it asks Ollama what is loaded and stops with the `ollama stop` command to run. It never unloads a model itself, because the model may belong to another project.
+- **One model on the GPU at a time.** Ollama keeps a model loaded for 5 minutes after its last request, and the next model or the embedders would then be pushed onto the CPU. So the CLI unloads a stage's models when the stage ends, even when it fails, and `embed` and `retrieve` refuse to start while Ollama holds a model, naming the `ollama stop` command to run. They never unload it themselves, because it may belong to another project. After a test stopped with Ctrl+C or a manual `ollama run`, unload it yourself with `ollama stop <model>`.
 - **Check placement with `ollama ps`.** It should show `100% GPU` for the generator. It rounds: the official Gemma tag's one layer on the CPU shows as `0%/100% CPU/GPU`, so read `check_ollama`'s log line (one decimal) or `ollama_models.jsonl` (`gpu_share`).
 - **Thinking is off for generation.** Qwen, Gemma 4 and gpt-oss are reasoning models. Each role's `reasoning_effort` in the config is sent with every request (`llm.py`): `"none"` for both generators, `"low"` for the critic, whose `max_tokens` leaves room for it. The judge, `gpt-6-luna`, is a reasoning model too: with `"none"` it accepts temperature 0 and the seed, and thinks not at all. An `-instruct-2507` tag, which never thinks, would be the alternative.
 - **Embeddings stay in Python** (sentence-transformers, fp16), not in Ollama. That gives full control over query prompts and pooling, and keeps the vectors free of extra quantization.
@@ -53,7 +53,7 @@ The `ollama` service in `docker-compose.yml` uses Compose profile `ollama` and:
 
 > **Rule:** never run both servers with models loaded. On one 16 GB GPU they push each other's layers to the CPU without any error.
 
-**0. Check GPU access from containers** (one time):
+**0. Check GPU access from containers** (one time). It needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (1.20.1 here), which the getting-started guide doesn't install:
 ```bash
 docker run --rm --gpus all ubuntu nvidia-smi         # should list the RTX 5070 Ti
 ```
@@ -138,11 +138,28 @@ docker compose down -v                                 # stop and DELETE all col
 
 **Collection names:** `{namespace}{corpus}_{method}_{overlap}_v2` (see `configs/default.yaml`). The namespace is empty for `data/`, and for another data dir its name (`data/size512` gives `size512_papers_sentence_overlap_v2`), so two data dirs never share a collection. Weaviate capitalises the first letter, so `papers_sentence_overlap_v2` is stored as `Papers_sentence_overlap_v2`. `config.collection_name` returns names in that form, so lookups match.
 
-**Problems:**
+## Problems
 
-| Symptom | Fix |
+| Symptom | Cause and fix |
 |---|---|
-| Connection timeouts or gRPC errors | Check that port 50051 is mapped |
-| Query error about a missing or unknown vector | `target_vector` must be `bge_m3` or `qwen3_06b`, matching the names in the config |
-| 401 errors | The key in `.env` doesn't match the one the container started with. Restart the container after changing `.env`. |
-| `port is already allocated` | Another Weaviate is running. Check with `docker ps`. |
+| **The computer** | |
+| `torch.cuda.is_available()` is `False` | The driver is older than 580, or the computer wasn't restarted after installing it ([The system](getting-started.md#the-system)). |
+| `docker: permission denied` | You aren't in the `docker` group yet: log out and back in. |
+| **Ollama** | |
+| `Ollama is not reachable` | `sudo systemctl status ollama`, then `sudo systemctl restart ollama`. |
+| `Ollama models not pulled: …` | Pull the tag, or build `gemma4-allgpu` ([commands](getting-started.md#ollama-and-the-models)). |
+| Context length or parallel slots don't match | The settings aren't active: set them again ([commands](getting-started.md#ollama-and-the-models)), then check `systemctl show ollama --property=Environment`. |
+| A generator is below 100% on the GPU | Something else holds GPU memory: find it with `ollama ps` and `nvidia-smi`, and stop it. On a GPU under 16 GB the models don't fit. A smaller quantization or the mixture-of-experts alternatives in `configs/default.yaml` make it another experiment ([models partly on the CPU](future-work.md#models-partly-on-the-cpu)). |
+| An LLM stage slows down in the middle | Another program took GPU memory, so part of the model moved to the CPU. Free the GPU, stop the stage and run it again: it continues. |
+| `embed` or `retrieve` stops because Ollama holds a model | `ollama stop <name>`, then run the stage again. |
+| **Weaviate** | |
+| Timeouts or gRPC errors | The container is down, or port 50051 isn't mapped: `docker compose ps`. |
+| 401 | The key in `.env` changed after the container started: `docker compose up -d --force-recreate`. |
+| `port is already allocated` | Another Weaviate is running: `docker ps`. |
+| A query error about a missing or unknown vector | `target_vector` must be `bge_m3` or `qwen3_06b`, the names in the config. |
+| `index`: `exists, built from other inputs` | The collections come from other chunks, another corpus or a `--limit` run: `uv run chunkeval index --recreate`. |
+| **The stages** | |
+| `audit`: English word lists missing | `sudo apt install wamerican wbritish`. |
+| `gen-qa` refused, naming settings that differ | A setting, the prompt or a document changed since the corpus's questions were made. Undo the change, or start that corpus over with `uv run chunkeval gen-qa --corpus <corpus> --recreate`, which deletes its questions only. |
+| `run chunkeval retrieve first` (from `answer` or `report`) | The questions or chunks changed after `retrieve`: run the stage it names, then continue. |
+| `eval` refuses to start | The estimate is above `ragas.max_cost_usd`. Lower `ragas.sample_per_corpus` (a smaller sample is the start of a larger one), or raise the cap on purpose. |

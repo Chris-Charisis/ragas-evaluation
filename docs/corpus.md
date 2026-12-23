@@ -21,7 +21,8 @@ uv run chunkeval parse                              # every corpus; only new or 
    [future work](future-work.md#running-headers-docling-leaves-in-the-text)).
 2. If the text layer is broken (unreadable characters, or a duplicated hidden layer:
    `parsing.ocr_max_*_ratio`), converts it again with full-page OCR, and keeps the OCR output only
-   if it helps (`ocr_helps`, see [the audit](findings/corpus.md#the-full-corpus-audit-2026-10-20)).
+   if it helps (`ocr_helps`, see [the audit](findings/corpus.md#the-full-corpus-audit-2026-10-20)). Its warnings
+   ("converting again with full-page OCR", "OCR doesn't fix it") are normal and need nothing from you.
 3. Infers heading levels (`parsing.heading_levels`: font size, numbering, or flat).
 4. Keeps the body only (`parsing.body[corpus]`): papers from the Introduction to the references,
    reports without contents, front and back matter. What went is in `meta.body`.
@@ -66,11 +67,22 @@ candidates, suspicious titles (except those already in `configs/titles.csv`), ga
 languages per text block, byte-identical PDFs and near-duplicates (8-word shingles), and size.
 
 **What it writes:** `runs/<run_id>/audit.txt` (the summary, one part per check) and `audit.json` (the
-numbers per document). What needs a decision is also logged as a warning: not fully converted, a
-broken text layer (garbled text in most of a document), not in English, duplicates, titles without an
-override. For each, replace or remove the PDF, or add a title override, then run `parse` and `audit`
-again until only accepted warnings are left. The corpus must be final before `chunk`: adding a
-document later changes the top-k of every question.
+numbers per document). What needs a decision is also logged as a warning:
+
+| Warning | What to do |
+|---|---|
+| `not fully converted` | Open the PDF. Usually acceptable: report_102 of the study kept 24 pages. |
+| `broken text layer?` (garbled text in most of a document) | Replace or remove the PDF. |
+| `not in English` | Replace or remove the PDF: its questions would mix languages with the English prompts. |
+| `byte-identical PDFs`, `near-duplicate pairs` | Remove one copy. A pair that shares only front matter can stay. |
+| `suspicious titles without an override` | Add `corpus,doc_id,title` rows to the file `parsing.title_overrides` names, with the title on the PDF's first page. |
+
+Also read the BODY SELECTION part of `audit.txt`: a document that lost most of its text to `parsing.body` points to a
+missing start heading, or to a drop rule that went too far.
+
+After a change, run `parse` and `audit` again until only warnings you accept are left. Only changed or retitled PDFs are
+parsed again. **The corpus must be final before `chunk`:** adding or removing a document later changes the top-k of every
+question, so everything from `chunk` on would have to be redone.
 
 The garbled-text check needs the English word lists in `/usr/share/dict` (`sudo apt install wamerican wbritish`).
 
@@ -85,7 +97,8 @@ uv run chunkeval chunk           # every corpus, all 6 variants (~1 min)
 
 **What it does** (`corpus/chunking/`). Every document is cut by 3 methods, each with and without
 overlap (`chunking.methods`, `chunking.overlap`), to `chunking.target_tokens` (256) with a cap of
-`max_tokens` (512):
+`max_tokens` (512). 256 comes from the previous round and isn't tuned; it is no limit of the model, since bge-m3
+reads up to 8,192 tokens:
 - **fixed-size** (`character.py`): the baseline. Windows of a fixed number of characters, calibrated per
   corpus so the mean chunk is the target, each cut moved to the nearest whitespace.
 - **sentence** (`sentence.py`): whole sentences (pysbd) packed towards the target.
