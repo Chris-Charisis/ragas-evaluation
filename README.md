@@ -102,7 +102,7 @@ Every stage logs to the console and to `runs/<id>/logs/`, reports its progress t
 | File | Contents |
 |---|---|
 | [docs/getting-started.md](docs/getting-started.md) | For new users: install, then a first experiment on your own PDFs in the UI |
-| [docs/ui.md](docs/ui.md) | The UI, screen by screen |
+| [docs/ui.md](docs/ui.md) | The UI, screen by screen ([how it works inside](docs/ui-internals.md)) |
 | [docs/rerun.md](docs/rerun.md) | Repeating the study on another machine, or running it on a new corpus, from the command line |
 | [docs/setup.md](docs/setup.md) | Ollama (server settings, models, quantization, moving it to Docker) and Weaviate |
 | [docs/corpus.md](docs/corpus.md) | Parse, audit, chunk, embed, index |

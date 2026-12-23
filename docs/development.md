@@ -8,7 +8,7 @@ Module paths in these docs are relative to `src/chunkeval/`. The folders follow 
 src/chunkeval/
 ├── cli.py              entry point, one subcommand per stage, and `status` and `ui` (`uv run chunkeval …`)
 ├── status.py           `chunkeval status`: which stages are missing, partial, up to date, stale or unknown; reads only
-├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
+├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md), [inside](ui-internals.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
 │   ├── setup.py        the Setup screen's fields, what they make of a config, the data folder rule and the save; never imports streamlit
 │   ├── subject.py      an experiment's subject: its prompt files made from prompts/templates/, its query prompt, and the subject read back; never imports streamlit
@@ -83,7 +83,7 @@ src/chunkeval/
 
 `tests/test_cli.py` fails if these three steps don't match. The UI offers each option on its Run screen only when `ui/runner.py` says where it goes (`WIDGET_OPTIONS`, `BUTTON_OPTIONS` or `NOT_OFFERED`), and `tests/test_ui_runner.py` fails for an option in none of them: decide it there too.
 
-**`chunkeval ui`** is no stage, like `status`: it replaces the process with the Streamlit server running `ui/app.py` on 127.0.0.1, without its Deploy button and developer menu ([the UI](ui.md)), and takes no lock, writes no log file or run folder and needs no secrets.
+**`chunkeval ui`** is no stage, like `status`: it replaces the process with the Streamlit server running `ui/app.py` on 127.0.0.1, without its Deploy button and developer menu ([why](ui-internals.md#starting-the-page)), and takes no lock, writes no log file or run folder and needs no secrets.
 
 **Guarding a stage's output in the data folder:** give the stage's `cli.Stage` a `data_guard="module:function"`, a function called like `run` that returns the `data_record.DataChange`s the call would make and writes nothing. The same test checks that it accepts the stage's options. The stage itself writes its record, if it has none yet ([the guard](#the-guard-on-the-data-folder)).
 

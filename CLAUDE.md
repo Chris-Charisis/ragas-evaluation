@@ -36,5 +36,8 @@ uv run pytest -m "not ollama and not openai and not gpu and not weaviate"    # o
 ## Writing
 
 - **Docs:** `README.md` stays a short front page. Details go into `docs/`, one file per pipeline phase.
+  - **Dated results** (what a run gave, trials, comparisons) go into `docs/findings/`. A stage's doc keeps a short reason with a link.
+  - **`docs/testing.md`** has one line per test file. The details go into the test file's docstring.
+  - **`docs/ui.md`** is for people who use the UI. How it works inside goes into `docs/ui-internals.md`.
 - **Helper code** goes into `src/chunkeval/` as a stage or module, never into a `scripts/` folder.
 - **Chunking methods** are called fixed-size, sentence and section in prose and in the UI. The keys `character` and `recursive` stay in the config, code and data.

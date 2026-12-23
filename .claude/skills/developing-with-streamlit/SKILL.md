@@ -8,7 +8,7 @@ metadata:
 
 # Streamlit in chunkeval
 
-An adapted copy of the skill that ships with Streamlit 1.68, kept in the repo so that every computer has the same one. The rules below are this project's and win over the guides in `references/`. `CLAUDE.md`, [docs/ui.md](../../../docs/ui.md) and [docs/development.md](../../../docs/development.md) win over both.
+An adapted copy of the skill that ships with Streamlit 1.68, kept in the repo so that every computer has the same one. The rules below are this project's and win over the guides in `references/`. `CLAUDE.md`, [docs/ui.md](../../../docs/ui.md) (what each screen does), [docs/ui-internals.md](../../../docs/ui-internals.md) (the rules behind it) and [docs/development.md](../../../docs/development.md) win over both.
 
 ## This project's rules
 
