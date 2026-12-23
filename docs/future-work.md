@@ -27,7 +27,7 @@ Considered for `answer` and left out for now (decided 2026-10-11).
 
 ## Random-context check of the abstention rule
 
-Not a stage (decided 2026-10-11). Run once by hand on 2026-10-21, in the trial that added the document titles and the setting rule (see [evaluation](evaluation.md#the-title-and-the-setting-rule-2026-10-21)): 250 questions answered from 5 random chunks of other documents abstained every time, under all three prompts tried.
+Not a stage (decided 2026-10-11). Run once by hand on 2026-10-21, in the trial that added the document titles and the setting rule (see [the findings](findings/evaluation.md#the-title-and-the-setting-rule-2026-10-21)): 250 questions answered from 5 random chunks of other documents abstained every time, under all three prompts tried.
 - **The sharper check** is the trial's other set: the top 5 bge-m3 chunks from other documents only, on-topic but from another study. The generator should refuse them unless another document holds the fact. It answered 17 of 250, 2 of them with another study's facts.
 - **As a stage option** (e.g. `chunkeval answer --check`, ~500 calls, ~10 min), both checks would test any later prompt change the same way. It would need its own output file next to the answers, and questions whose top `k_max` hold at least `top_k` chunks of other documents (about 2 in 3 on the full corpus).
 

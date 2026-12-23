@@ -13,7 +13,7 @@ Blocks marked **[source]** run on the machine that has the current corpus; every
 
 **Time and cost.** About 7 hours of unattended local compute up to the paid stage (most of it Q-A
 generation, critic and RAG answers), then the Ragas judge: about 14 hours and $9 at the current sample
-size, as measured on the full corpus ([costs](evaluation.md#ragas-evaluation-eval)), with a hard cap in the config.
+size, as measured on the full corpus ([costs](findings/evaluation.md#ragas-cost-on-the-full-corpus)), with a hard cap in the config.
 Only `eval` costs money; nothing before it calls a paid API.
 
 ## Contents
@@ -271,7 +271,7 @@ The stage changes nothing; its warnings are what needs a decision:
 
 Also read the BODY SELECTION part of `audit.txt`: a document that lost most of its text to
 `parsing.body` points to a missing start heading or a drop rule that went too far ([the full-corpus
-audit](corpus.md#audit-audit)).
+audit](findings/corpus.md#the-full-corpus-audit-2026-10-20)).
 
 After any change, run both again. Only changed or retitled PDFs are re-parsed, and the JSON of a removed
 PDF is deleted:

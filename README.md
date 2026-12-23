@@ -14,7 +14,7 @@ is paired by question, with bootstrap intervals.
 **The result:** section chunking came out best in both corpora: its top 5 chunks hold about 6 percentage points more of
 the evidence than those of the baseline, fixed-size windows without overlap. The differences are small, 3 to 7 points at
 best, and too small to rank the better setups (section, and the other two with overlap) against each other
-([details](docs/report.md)).
+([all results](docs/findings/results.md)).
 
 It replaces the previous round's pipeline, `ragas_evaluation.py`, whose results are in
 `ragas_results_analysis_new.docx`. Both are kept locally as a reference and are not in the repository.
@@ -93,7 +93,7 @@ Every stage logs to the console and to `runs/<id>/logs/`, reports its progress t
 3. **Chunk sizes are measured in bge-m3 tokens**, with the tokenizer pinned to the same Hub commit as the bge-m3 embedder. Chunks target 256 tokens with a cap of 512, an experimental choice rather than a model limit (bge-m3 reads up to 8192). 256 tokens is about 160 words on the full corpus, not the previous round's 200; the reason for keeping it is in `configs/default.yaml`. The grid is 3 methods × overlap on/off × 2 corpora: 12 collections.
 4. **Two embedders, stored as named vectors in the same 12 collections.** `BAAI/bge-m3` is the primary and is used for everything. `Qwen/Qwen3-Embedding-0.6B` gets the free span metrics only, to check whether the chunker ranking holds under another embedder, and whether the embedder or the chunker is the bigger lever. Both are pinned to a Hub commit ([corpus](docs/corpus.md#embed-embed)).
 5. **Correct Ragas inputs:** `user_input` = question, `retrieved_contexts` = the top-k chunks, each with its document's title as the generator read it, `response` = the RAG answer, `reference` = the gold answer. The old script used the gold answer as `response` and the source chunk as `reference`.
-6. **Local models where possible, one paid judge.** On Ollama: `gemma4:12b-it-q8_0` writes the Q-A pairs (as the derived all-GPU tag `gemma4-allgpu`), `gpt-oss:20b` is the critic, `qwen3.5:9b-q8_0` writes the RAG answers. Three different families, so no model judges its own text. The judge is OpenAI's `gpt-6-luna` with reasoning off, chosen over `gpt-4.1-mini-2025-04-14` after both judged the same pilot ([evaluation](docs/evaluation.md#the-judge-gpt-6-luna-instead-of-gpt-41-mini-2026-10-21)).
+6. **Local models where possible, one paid judge.** On Ollama: `gemma4:12b-it-q8_0` writes the Q-A pairs (as the derived all-GPU tag `gemma4-allgpu`), `gpt-oss:20b` is the critic, `qwen3.5:9b-q8_0` writes the RAG answers. Three different families, so no model judges its own text. The judge is OpenAI's `gpt-6-luna` with reasoning off, chosen over `gpt-4.1-mini-2025-04-14` after both judged the same pilot ([evaluation](docs/findings/evaluation.md#the-judge-gpt-6-luna-instead-of-gpt-41-mini-2026-10-21)).
 7. **Metrics:** span-based retrieval metrics (hit@k, span recall@k, MRR, IoU and precision, context tokens), the 4 Ragas metrics plus factual correctness, judge-free text metrics, all stored per question, with bootstrap CIs, paired comparisons and a budget-matched view.
 8. **Never pay twice.** Every LLM stage keeps what it was told: `gen-qa` saves each unit's outcome as it arrives, and the critic, the RAG generator and the judge cache every call under a hash of what decides it. The answer and judge caches are shared by every run and data dir (`data/llm_cache/`). A re-run, a crash or a new `run_id` never asks again what was already answered, and the judge refuses to start above a cost cap (`ragas.max_cost_usd`).
 
@@ -105,12 +105,13 @@ Every stage logs to the console and to `runs/<id>/logs/`, reports its progress t
 | [docs/ui.md](docs/ui.md) | The UI, screen by screen |
 | [docs/rerun.md](docs/rerun.md) | Repeating the study on another machine, or running it on a new corpus, from the command line |
 | [docs/setup.md](docs/setup.md) | Ollama (server settings, models, quantization, moving it to Docker) and Weaviate |
-| [docs/corpus.md](docs/corpus.md) | Parse, audit, chunk, embed, index; the full-corpus audit and what was decided |
+| [docs/corpus.md](docs/corpus.md) | Parse, audit, chunk, embed, index |
 | [docs/qa.md](docs/qa.md) | Q-A generation and filtering, hand labelling |
 | [docs/evaluation.md](docs/evaluation.md) | Retrieval and span metrics, RAG answers, Ragas evaluation and its cost guard |
-| [docs/report.md](docs/report.md) | The report: statistics, the ranking rule, what it shows |
+| [docs/report.md](docs/report.md) | The report: what it contains, the statistics, the ranking rule |
+| [docs/findings/](docs/findings/) | What was found: the study's [results](docs/findings/results.md), and the dated results behind each stage's settings ([corpus](docs/findings/corpus.md), [questions](docs/findings/questions.md), [evaluation](docs/findings/evaluation.md)) |
 | [docs/development.md](docs/development.md) | Package layout, conventions, the CLI, configs for other experiments, dependencies |
 | [docs/testing.md](docs/testing.md) | Running the tests, what each test file covers, writing new ones |
 | [docs/future-work.md](docs/future-work.md) | Extensions considered and left out for now |
 
-Each stage's doc says what it does, what it writes, the decisions behind its settings, and what was found on the dev docs and on the full corpus.
+Each stage's doc says what the stage does, what it writes and why its settings are what they are, with links to the findings behind them.
