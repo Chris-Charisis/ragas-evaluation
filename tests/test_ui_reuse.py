@@ -8,6 +8,7 @@ stages' own writers where they have one), and the new data folders are made in a
 files that use `Source` asks Ollama: the digests are what `digest` says.
 """
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -33,6 +34,8 @@ from chunkeval.ui import reuse, runner, setup
 from test_filtering import FakeCritic, fake_embed, stage_pairs, strict_on_generic
 from test_status import parsed_meta
 
+pytestmark = pytest.mark.usefixtures("repo_prompts_untouched")
+
 CORPORA = ("papers", "reports")
 
 
@@ -53,6 +56,7 @@ class Source:
     def __init__(self, ui_configs, tmp_path: Path, docs: int = 2) -> None:
         self.configs = ui_configs
         self.root = tmp_path / "data_root"
+        self.prompts_root = tmp_path / "prompts_root"           # where a save puts an experiment's own prompts
         pdfs = {corpus: tmp_path / "pdfs" / corpus for corpus in CORPORA}
         for corpus, folder in pdfs.items():
             folder.mkdir(parents=True)
@@ -131,7 +135,7 @@ class Source:
         source = setup.load_source(self.configs.configs_dir, self.configs.configs_dir / "default.yaml")
         got: list = []
         path = setup.save(self.configs.configs_dir, source, values or {}, name, True, self.root,
-                          on_copy=got.append if copy else None)
+                          on_copy=got.append if copy else None, prompts_root=self.prompts_root)
         return path, (got[0] if got else None)
 
     def new_cfg(self, name="new-run"):
@@ -232,7 +236,8 @@ def test_without_on_copy_or_without_a_folder_of_its_own_nothing_is_copied(source
     assert path.exists() and copied is None and not source.root.exists()
     got: list = []
     loaded = setup.load_source(source.configs.configs_dir, source.configs.configs_dir / "default.yaml")
-    setup.save(source.configs.configs_dir, loaded, {"top_k": 7}, "shared", False, source.root, on_copy=got.append)
+    setup.save(source.configs.configs_dir, loaded, {"top_k": 7}, "shared", False, source.root, on_copy=got.append,
+               prompts_root=source.prompts_root)
     assert got == [] and not source.root.exists()
 
 
@@ -684,8 +689,9 @@ def test_without_the_copy_there_is_no_check(source):
 
 def preview(source, values=None) -> dict[str, tuple[tuple[str, ...], dict[str, str]]]:
     loaded = setup.load_source(source.configs.configs_dir, source.configs.configs_dir / "default.yaml")
-    planned = setup.plan(loaded, values or {}, "new-run", True)
-    return {part.label: (part.copied, dict(part.not_copied)) for part in reuse.preview(loaded.cfg, planned.cfg)}
+    planned = setup.plan(loaded, values or {}, "new-run", True, source.prompts_root)
+    return {part.label: (part.copied, dict(part.not_copied))
+            for part in reuse.preview(loaded.cfg, planned.cfg, planned.prompts)}
 
 
 def test_the_preview_says_all_three_parts_are_copied_for_every_collection(source):
@@ -703,6 +709,48 @@ def test_the_preview_names_the_changed_setting(source, values, part, why):
     found = preview(source, values)
     assert found[part] == ((), {c: why for c in CORPORA})
     assert found["Parsed documents"] == (CORPORA, {})
+
+
+HOSPITAL = {"subject_collection": "contracts and policies of a hospital",
+            "subject_asker": "a hospital administrator",
+            "subject_details": "a department, a supplier, a contract, a year"}
+
+
+@pytest.mark.parametrize("values, why", [
+    (HOSPITAL, "made with other settings: the generation prompt"),
+    ({**HOSPITAL, "qa_generator_model": "another:7b"},
+     "made with other settings: Question generator: model; the generation prompt"),
+])
+def test_the_preview_of_a_changed_subject_names_the_prompt_that_isnt_written_yet(source, values, why):
+    found = preview(source, values)
+    assert found["Parsed documents"] == (CORPORA, {})
+    assert found["Generated questions"] == ((), {c: why for c in CORPORA})
+    assert found["Kept questions"] == ((), {c: "its generated questions aren't copied" for c in CORPORA})
+    assert not source.prompts_root.exists()
+
+
+@pytest.mark.parametrize("critic_too", [True, False], ids=["both prompts", "the generation prompt only"])
+def test_the_preview_compares_the_records_with_the_texts_of_the_new_prompts(source, critic_too):
+    """Records that hold what the new files will hold: the preview promises them, and the save copies them."""
+    loaded = setup.load_source(source.configs.configs_dir, source.configs.configs_dir / "default.yaml")
+    planned = setup.plan(loaded, HOSPITAL, "new-run", True, source.prompts_root)
+    sha = {key: hashlib.sha256(text.encode("utf-8")).hexdigest() for key, text in planned.prompts.items()}
+    # The kept questions' record: with the new dedup and critic settings only the prompt's hash can differ.
+    for file, key, name, rewrite_it in (("raw.provenance.json", "prompt_sha256", "qa_generation", True),
+                                        ("filtered.provenance.json", "critic_prompt_sha256", "qa_critic", critic_too)):
+        path = source.data / "qa" / file
+        record = json.loads(path.read_text(encoding="utf-8"))
+        for settings in record["settings" if "settings" in record else "settings_by_corpus"].values():
+            if rewrite_it:
+                settings[key] = sha[name]
+        path.write_text(json.dumps(record), encoding="utf-8")
+    found = preview(source, HOSPITAL)
+    assert found["Generated questions"] == (CORPORA, {})
+    expected = (CORPORA, {}) if critic_too else (
+        (), {c: "made with other settings: the critic's prompt" for c in CORPORA})
+    assert found["Kept questions"] == expected
+    _, copied = source.save(HOSPITAL)
+    assert counts(copied) == {c: (2, 4, 2 if critic_too else 0) for c in CORPORA}
 
 
 def test_the_preview_compares_the_settings_of_the_parsed_documents_and_questions_follow_them(source, tmp_path):

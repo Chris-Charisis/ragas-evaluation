@@ -121,6 +121,19 @@ def raw_config() -> dict:
     return yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
 
 
+def _prompts_now() -> dict:
+    """Everything under the repo's prompts/, the folders too."""
+    return {str(p): p.read_bytes() if p.is_file() else None for p in (REPO_ROOT / "prompts").rglob("*")}
+
+
+@pytest.fixture
+def repo_prompts_untouched():
+    """Fails a test that wrote into the repo's prompts/: the UI's saves must go to a temporary `prompts_root`."""
+    before = _prompts_now()
+    yield
+    assert _prompts_now() == before
+
+
 @pytest.fixture
 def cfg(tmp_path):
     """The validated default config, with data_dir, runs_dir and the shared LLM caches redirected to a temp dir.

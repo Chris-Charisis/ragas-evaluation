@@ -1049,7 +1049,8 @@ def fetch_status(config_file: Path, prefix: list[str] | None = None) -> StatusRe
 @dataclass
 class Services:
     """Everything the page reaches outside itself, so a test can replace it: the configs folder, the processes, the
-    command prefix, the status subprocess, the launcher and where new experiments check for a data folder."""
+    command prefix, the status subprocess, the launcher, where new experiments check for a data folder and where one's
+    own prompt files go."""
     registry: Registry
     configs_dir: Path = CONFIGS_DIR
     default_config: Path | None = None                 # the `--config` of `chunkeval ui`
@@ -1057,6 +1058,7 @@ class Services:
     status_fetcher: Callable[[Path], StatusResult] | None = None
     launcher: Callable[..., Launched] | None = None
     data_root: Path | None = None                      # None: <repo>/data
+    prompts_root: Path | None = None                   # None: <repo>/prompts
 
     def fetch_status(self, config_file: Path) -> StatusResult:
         return (self.status_fetcher or (lambda path: fetch_status(path, self.prefix)))(config_file)

@@ -7,6 +7,7 @@ data folder is one too (`study`), so nothing here depends on what this computer 
 """
 import copy
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,9 @@ import yaml
 
 from chunkeval.core import config
 from chunkeval.core.schema import REPO_ROOT
-from chunkeval.ui import results, runner, setup
+from chunkeval.evaluation import answering
+from chunkeval.qa import filtering, generation
+from chunkeval.ui import reuse, results, runner, setup, subject
 from conftest import DEFAULT_CONFIG
 from test_ui_reuse import Source
 
@@ -29,6 +32,9 @@ def study(tmp_path, monkeypatch) -> Path:
     return folder
 
 
+pytestmark = pytest.mark.usefixtures("repo_prompts_untouched")
+
+
 @pytest.fixture
 def configs(ui_configs):
     ui_configs.write()
@@ -39,8 +45,14 @@ def source(configs, name="default") -> setup.Source:
     return setup.load_source(configs.configs_dir, configs.configs_dir / f"{name}.yaml")
 
 
+def prompts_root(configs) -> Path:
+    """Where the saves of these tests put an experiment's own prompts."""
+    return configs.tmp_path / "prompts_root"
+
+
 def save(configs, values, name="new-exp", own=False, base="default") -> Path:
-    return setup.save(configs.configs_dir, source(configs, base), values, name, own, configs.tmp_path / "data_root")
+    return setup.save(configs.configs_dir, source(configs, base), values, name, own, configs.tmp_path / "data_root",
+                      prompts_root=prompts_root(configs))
 
 
 def files(configs) -> dict:
@@ -137,7 +149,7 @@ def test_the_real_default_config_with_form_changes_loads_as_expected(tmp_path):
         "methods": ["sentence", "recursive"], "overlap": [True], "baseline": "sentence_overlap", "target_tokens": 300,
         "qa_generator_max_tokens": None, "qa_critic_effort": setup.NOT_SENT, "mode": "hybrid", "hybrid_alpha": 0.7,
         "k_values": [1, 3, "7"], "max_cost_usd": 20.0, "price_output": 0.6, "corpora": ["papers"],
-    }, name, data_root=tmp_path / "data_root")
+    }, name, data_root=tmp_path / "data_root", prompts_root=tmp_path / "prompts_root")
 
     expected = config.load_config(DEFAULT_CONFIG)
     expected.run_id = name
@@ -793,7 +805,8 @@ def test_saving_checks_the_config_of_chunkeval_ui_wherever_it_is(configs, name, 
     mine.write_text(yaml.safe_dump(raw), encoding="utf-8")
     before = files(configs)
     with pytest.raises(runner.ExperimentError, match=why):
-        setup.save(configs.configs_dir, source(configs), {}, name, own, configs.tmp_path / "data_root", mine)
+        setup.save(configs.configs_dir, source(configs), {}, name, own, configs.tmp_path / "data_root", mine,
+                   prompts_root=prompts_root(configs))
     assert files(configs) == before
     assert why.split(" ", 1)[1] in setup.name_problem(configs.configs_dir, source(configs), name, own,
                                                       configs.tmp_path / "data_root", extra=mine)
@@ -808,10 +821,10 @@ def test_saving_copies_only_when_asked(ui_configs, tmp_path):
     made = Source(ui_configs, tmp_path)
     loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
     args = (ui_configs.configs_dir, loaded, {"target_tokens": 300})
-    path = setup.save(*args, "not-asked", False, made.root)
+    path = setup.save(*args, "not-asked", False, made.root, prompts_root=made.prompts_root)
     assert path == ui_configs.configs_dir / "not-asked.yaml" and path.exists() and not made.root.exists()
     got: list = []
-    path = setup.save(*args, "asked", False, made.root, on_copy=got.append)
+    path = setup.save(*args, "asked", False, made.root, on_copy=got.append, prompts_root=made.prompts_root)
     assert path == ui_configs.configs_dir / "asked.yaml" and path.exists()
     (copied,) = got
     assert copied.folder == made.root / "asked" and (copied.folder / "qa" / "filtered.jsonl").exists()
@@ -823,7 +836,8 @@ def test_a_refused_save_copies_nothing(ui_configs, tmp_path):
     loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
     got: list = []
     with pytest.raises(setup.Refused, match="below the target"):
-        setup.save(ui_configs.configs_dir, loaded, {"max_tokens": 1}, "new-exp", False, made.root, on_copy=got.append)
+        setup.save(ui_configs.configs_dir, loaded, {"max_tokens": 1}, "new-exp", False, made.root, on_copy=got.append,
+                   prompts_root=made.prompts_root)
     assert got == [] and not made.root.exists()
 
 
@@ -837,10 +851,291 @@ def test_the_copy_logic_loads_no_heavy_module(ui_configs, tmp_path):
             "planned = setup.plan(source, {}, 'new-exp', True)\n"
             "reuse.preview(source.cfg, planned.cfg)\n"
             "got = []\n"
-            "setup.save(configs, source, {}, 'new-exp', True, root, on_copy=got.append)\n"
+            "setup.save(configs, source, {}, 'new-exp', True, root, on_copy=got.append, "
+            "prompts_root=root.parent / 'prompts_root')\n"
             "assert got[0].collections[0].kept and len(got[0].also) == 2, got\n"
             "heavy = [m for m in ('streamlit', 'torch', 'weaviate', 'ragas', 'matplotlib', 'scipy') "
             "if m in sys.modules]\n"
             "assert not heavy, heavy\n")
     subprocess.run([sys.executable, "-c", code, str(ui_configs.configs_dir), str(tmp_path / "data_root")], check=True,
                    cwd=REPO_ROOT)
+
+
+# --------------------------------------------------------------------------------------
+# The subject (ui/subject.py, tests/test_ui_subject.py)
+# --------------------------------------------------------------------------------------
+
+HOSPITAL = {"subject_collection": "contracts and policies of a hospital",
+            "subject_asker": "a hospital administrator",
+            "subject_details": "a department, a supplier, a contract, a year"}
+PROMPT_KEYS = ("qa_generation", "qa_critic", "rag_answer")
+
+
+def hand_written_prompts(configs) -> None:
+    """default.yaml with prompts that no template made, so no subject is known."""
+    folder = configs.tmp_path / "hand"
+    folder.mkdir()
+    for key in PROMPT_KEYS:
+        (folder / f"{key}.md").write_bytes((REPO_ROOT / "prompts" / f"{key}.md").read_bytes() + b"\nMine.\n")
+    rewrite(configs.configs_dir / "default.yaml",
+            lambda raw: raw["prompts"].update({key: str(folder / f"{key}.md") for key in PROMPT_KEYS}))
+
+
+def files_pass_the_stages_loaders(cfg) -> None:
+    generation.load_prompt(cfg.prompts.qa_generation)
+    filtering.load_critic_prompt(cfg.prompts.qa_critic)
+    answering.load_prompt(cfg.prompts.rag_answer)
+
+
+def test_the_form_starts_with_the_sources_subject(configs):
+    assert {f: setup.defaults(source(configs))[f] for f in subject.FIELDS} == subject.SHIPPED
+    save(configs, HOSPITAL, "hospital")
+    own = source(configs, "hospital")
+    assert {f: setup.defaults(own)[f] for f in subject.FIELDS} == HOSPITAL and not own.subject.edited
+    hand_written_prompts(configs)
+    assert [setup.defaults(source(configs))[f] for f in subject.FIELDS] == ["", "", ""]
+
+
+@pytest.mark.parametrize("kind", ["shipped", "its own", "none known"])
+def test_an_unchanged_subject_keeps_the_sources_prompts_and_query_prompts(configs, kind):
+    base = "default"
+    if kind == "its own":
+        save(configs, HOSPITAL, "hospital")
+        base = "hospital"
+    elif kind == "none known":
+        hand_written_prompts(configs)
+    src = source(configs, base)
+    made_before = sorted(p.name for p in prompts_root(configs).glob("*"))
+    # an added space or full stop isn't a change, and neither is what is no value at all
+    spaced = {f: f"  {value} . " if value else " . " for f, value in setup.defaults(src).items() if f in subject.FIELDS}
+    for n, values in enumerate(({}, spaced)):
+        planned = setup.plan(src, values, "new-exp", prompts_root=prompts_root(configs))
+        assert planned.problems == [] and planned.prompts is None and planned.changes == []
+        cfg = config.load_config(save(configs, values, f"same-{n}", base=base))
+        assert cfg.prompts == src.cfg.prompts and cfg.embedding.models == src.cfg.embedding.models
+    assert sorted(p.name for p in prompts_root(configs).glob("*")) == made_before
+
+
+@pytest.mark.parametrize("field", subject.FIELDS)
+def test_one_changed_field_gives_prompts_and_a_data_folder_of_its_own(configs, field):
+    values = {field: HOSPITAL[field] + "."}
+    src = source(configs)
+    planned = setup.plan(src, values, "new-exp", prompts_root=prompts_root(configs))
+    assert planned.problems == [] and planned.own_data and not prompts_root(configs).exists()     # plan writes nothing
+    assert list(planned.prompts) == list(PROMPT_KEYS)
+    assert setup.setting_names(planned.builds) == ["Subject"]
+    assert {"prompts.qa_generation", "prompts.qa_critic"} <= set(planned.builds)
+
+    path = save(configs, values)
+    assert path.read_text(encoding="utf-8") == planned.text
+    folder = prompts_root(configs) / "new-exp"
+    assert sorted(p.name for p in folder.iterdir()) == sorted(f"{key}.md" for key in PROMPT_KEYS)
+    cfg = config.load_config(path)
+    for key in PROMPT_KEYS:
+        assert getattr(cfg.prompts, key) == folder / f"{key}.md"
+        assert (folder / f"{key}.md").read_bytes() == planned.prompts[key].encode("utf-8")
+        assert f"- {subject.MARKERS[field]}: {HOSPITAL[field]}\n" in planned.prompts[key]
+    files_pass_the_stages_loaders(cfg)
+    assert cfg.paths.data_dir == REPO_ROOT / "data" / "new-exp"
+    assert set(saved(path)["prompts"]) == set(PROMPT_KEYS)
+    assert config.load_config(configs.configs_dir / "default.yaml").prompts == src.cfg.prompts
+
+    # The embedder's instruction names only the collection, so only that field replaces it.
+    collection = field == "subject_collection"
+    assert ("embedding.models.qwen3_06b.query_prompt" in planned.builds) is collection
+    assert cfg.embedding.models["qwen3_06b"].query_prompt == (
+        subject.query_prompt(HOSPITAL[field]) if collection else src.cfg.embedding.models["qwen3_06b"].query_prompt)
+    assert cfg.embedding.models["bge_m3"].query_prompt == ""
+
+
+def test_without_a_known_subject_a_filled_in_collection_is_a_changed_one(configs):
+    hand_written_prompts(configs)
+    values = subject.SHIPPED                            # the shipped wording too: nothing says the source has it
+    cfg = config.load_config(save(configs, values))
+    assert cfg.embedding.models["qwen3_06b"].query_prompt == subject.query_prompt(values["subject_collection"])
+
+
+def test_the_same_subject_gives_the_same_files_under_any_name(configs):
+    save(configs, HOSPITAL, "one")
+    save(configs, HOSPITAL, "two")
+    for key in PROMPT_KEYS:
+        assert (prompts_root(configs) / "one" / f"{key}.md").read_bytes() == (
+            prompts_root(configs) / "two" / f"{key}.md").read_bytes()
+
+
+def test_a_query_prompt_of_another_format_stays(configs):
+    rewrite(configs.configs_dir / "default.yaml",
+            lambda raw: raw["embedding"]["models"]["qwen3_06b"].update(query_prompt="Find the passages: "))
+    cfg = config.load_config(save(configs, HOSPITAL))
+    assert cfg.embedding.models["qwen3_06b"].query_prompt == "Find the passages: "
+
+
+def test_without_a_name_the_new_prompts_are_shown_under_a_placeholder(configs):
+    src = source(configs)
+    planned = setup.plan(src, HOSPITAL)                    # the repo's prompts/: nothing is written by a plan
+    assert "  qa_generation: prompts/<name>/qa_generation.md\n" in planned.text
+    assert ("prompts.qa_critic", '"prompts/qa_critic.md"', '"prompts/<name>/qa_critic.md"') in planned.changes
+    assert planned.own_data and "data_dir: data/<name>\n" in planned.text
+    named = setup.plan(src, HOSPITAL, "hospital")
+    assert "  rag_answer: prompts/hospital/rag_answer.md\n" in named.text
+
+
+def test_the_settings_of_the_subject_have_one_name():
+    keys = ["prompts.qa_critic", "prompts.qa_generation", "prompts.rag_answer",
+            "embedding.models.qwen3_06b.query_prompt"]
+    assert setup.setting_names(keys) == ["Subject"]
+    assert setup.setting_names(["embedding.models.qwen3_06b.revision", *keys]) == ["Embedders", "Subject"]
+
+
+@pytest.mark.parametrize("values, message", [
+    ({"subject_collection": ""}, r"Subject: say what the collection is\."),
+    ({"subject_asker": " . ; "}, r"Subject: say who asks the questions\."),
+    ({"subject_details": "\n"}, r"Subject: say what makes a question specific\."),
+    ({"subject_collection": "x" * 301}, 'Subject: "What the collection is" takes at most 300 characters'),
+    ({**HOSPITAL, "subject_details": "y " * 200}, 'Subject: "What makes a question specific" takes at most 300'),
+])
+def test_an_empty_or_too_long_field_of_a_changed_subject_is_refused(configs, values, message):
+    refused(configs, values, message)
+    assert not prompts_root(configs).exists()
+
+
+def test_a_field_of_300_characters_is_accepted(configs):
+    assert save(configs, {"subject_asker": "x" * 300 + " ."}).exists()
+
+
+def test_without_a_known_subject_all_three_are_needed(configs):
+    hand_written_prompts(configs)
+    refused(configs, {"subject_collection": "contracts"}, "say who asks the questions.*say what makes")
+    assert not prompts_root(configs).exists()
+    cfg = config.load_config(save(configs, HOSPITAL))
+    assert cfg.prompts.qa_critic == prompts_root(configs) / "new-exp" / "qa_critic.md"
+
+
+@pytest.mark.parametrize("taken", ["folder", "file", "templates"])
+def test_a_name_whose_prompt_folder_exists_is_refused(configs, taken):
+    name = "templates" if taken == "templates" else "taken"
+    there = prompts_root(configs) / name
+    there.parent.mkdir()
+    if taken == "file":
+        there.write_text("mine", encoding="utf-8")
+    else:
+        there.mkdir()
+        (there / "qa_critic.md").write_text("mine", encoding="utf-8")
+    before = sorted(prompts_root(configs).rglob("*"))
+    refused(configs, HOSPITAL, f"Name: .*{name} exists already, and the new experiment's prompts", name=name)
+    assert sorted(prompts_root(configs).rglob("*")) == before
+    args = (configs.configs_dir, source(configs), name, False, configs.tmp_path / "data_root")
+    assert setup.name_problem(*args, prompts_root=prompts_root(configs), new_prompts=True)
+    # only when new prompts are to be written
+    assert setup.name_problem(*args, prompts_root=prompts_root(configs)) is None
+    assert save(configs, {"top_k": 7}, name).exists()
+    assert sorted(prompts_root(configs).rglob("*")) == before
+
+
+@pytest.mark.parametrize("name", ["templates", "qa_generation.md"])
+def test_in_the_repo_the_templates_and_the_shipped_files_take_their_names(configs, name):
+    args = (configs.configs_dir, source(configs), name, False, configs.tmp_path / "data_root")
+    assert setup.name_problem(*args, new_prompts=True) == (
+        f"Name: prompts/{name} exists already, and the new experiment's prompts would go there")
+
+
+def test_a_prompt_folder_that_appears_after_the_checks_is_not_written_into(configs, monkeypatch):
+    there = prompts_root(configs) / "new-exp"
+    there.mkdir(parents=True)
+    monkeypatch.setattr(setup, "name_problem", lambda *args, **kwargs: None)
+    refused(configs, HOSPITAL, "new-exp exists already")
+    assert there.is_dir() and list(there.iterdir()) == []
+
+
+def disk_full(error):
+    def fail(*args, **kwargs):
+        raise error
+    return fail
+
+
+def second_prompt_file(monkeypatch):
+    real, written = Path.write_bytes, []
+
+    def write_bytes(path, data):
+        if path.suffix == ".md":
+            written.append(path)
+            if len(written) == 2:
+                raise OSError("No space left")
+        return real(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+
+
+@pytest.mark.parametrize("break_it, error, message", [
+    (second_prompt_file, runner.ExperimentError, "nothing was saved: No space left"),
+    (lambda m: m.setattr(runner, "write_experiment", disk_full(runner.ExperimentError("the config failed"))),
+     runner.ExperimentError, "the config failed"),
+    (lambda m: m.setattr(runner, "write_experiment", disk_full(ValueError("odd"))), ValueError, "odd"),
+    (lambda m: m.setattr(runner, "write_experiment", disk_full(KeyboardInterrupt())), KeyboardInterrupt, None),
+    (lambda m: m.setattr(reuse, "_copy_valid", disk_full(OSError("No space left"))), runner.ExperimentError,
+     "nothing was saved.*No space left"),
+    (lambda m: m.setattr(reuse, "_copy_valid", disk_full(RuntimeError("odd"))), RuntimeError, "odd"),
+], ids=["a prompt file", "the config", "the config, another error", "Ctrl+C", "a copy", "a copy, another error"])
+def test_a_save_that_fails_leaves_no_prompt_folder(ui_configs, tmp_path, monkeypatch, break_it, error, message):
+    made = Source(ui_configs, tmp_path)
+    other = made.prompts_root / "other"
+    other.mkdir(parents=True)
+    (other / "qa_critic.md").write_text("another experiment's", encoding="utf-8")
+    loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
+    before = made.configs_now()
+    break_it(monkeypatch)
+    with pytest.raises(error, match=message):
+        setup.save(ui_configs.configs_dir, loaded, HOSPITAL, "new-exp", False, made.root, on_copy=lambda copied: None,
+                   prompts_root=made.prompts_root)
+    assert made.configs_now() == before and not (made.root / "new-exp").exists()
+    assert [p.name for p in made.prompts_root.iterdir()] == ["other"]
+    assert (other / "qa_critic.md").read_text(encoding="utf-8") == "another experiment's"
+
+
+def test_the_prompts_are_there_when_the_questions_are_compared(ui_configs, tmp_path):
+    """The copy reads the new experiment's prompts, so it says what differs and not that it can't be checked."""
+    made = Source(ui_configs, tmp_path)
+    _, copied = made.save(HOSPITAL)
+    assert [c.documents for c in copied.collections] == [2, 2] and [c.generated for c in copied.collections] == [0, 0]
+    assert copied.left_out == tuple(f"{c}: its generated questions aren't copied: made with other settings: the "
+                                    "generation prompt." for c in ("papers", "reports"))
+
+
+def test_from_an_experiment_with_a_subject_the_files_are_kept_and_the_questions_copied(ui_configs, tmp_path):
+    made = Source(ui_configs, tmp_path)
+    own = tmp_path / "made_earlier"
+    own.mkdir()
+    for key, text in subject.prompt_files(HOSPITAL).items():
+        (own / f"{key}.md").write_text(text, encoding="utf-8")
+    made.edit(lambda raw: raw["prompts"].update({key: str(own / f"{key}.md") for key in PROMPT_KEYS}))
+    shutil.rmtree(made.data)
+    made.build()                                            # its questions were made with these prompts
+    loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
+    assert loaded.subject == subject.Found(HOSPITAL)
+    path, copied = made.save({"target_tokens": 300})
+    assert [(c.documents, c.generated, c.kept) for c in copied.collections] == [(2, 4, 2), (2, 4, 2)]
+    assert config.load_config(path).prompts == loaded.cfg.prompts and not made.prompts_root.exists()
+
+
+def test_a_broken_template_is_a_problem_only_of_a_changed_subject(configs, monkeypatch):
+    folder = configs.tmp_path / "templates"
+    shutil.copytree(REPO_ROOT / "prompts" / "templates", folder)
+    (folder / "qa_critic.md").unlink()
+    monkeypatch.setattr(subject, "TEMPLATES_DIR", folder)
+    planned = setup.plan(source(configs), HOSPITAL, "new-exp", prompts_root=prompts_root(configs))
+    assert planned.prompts is None
+    (problem,) = planned.problems
+    assert problem == f"Subject: {folder / 'qa_critic.md'} can't be read (FileNotFoundError)."
+    refused(configs, HOSPITAL, "qa_critic.md can't be read")
+    assert not prompts_root(configs).exists()
+    assert save(configs, {"top_k": 7}).exists()
+
+
+def test_the_digest_follows_the_subject_of_the_prompt_files(configs):
+    save(configs, HOSPITAL, "hospital")
+    first = source(configs, "hospital").digest
+    for key in PROMPT_KEYS:
+        path = prompts_root(configs) / "hospital" / f"{key}.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("- asker: a hospital administrator",
+                                                                 "- asker: a nurse"), encoding="utf-8")
+    assert source(configs, "hospital").digest != first

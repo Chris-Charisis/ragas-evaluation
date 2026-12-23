@@ -7,6 +7,7 @@ is one too). The launcher fails the test: the screen starts nothing.
 """
 import contextlib
 import re
+import shutil
 import threading
 import types
 from pathlib import Path
@@ -18,9 +19,13 @@ from streamlit.runtime.scriptrunner import RerunData, get_script_run_ctx
 from streamlit.testing.v1 import AppTest
 
 from chunkeval.core.lock import stage_lock
-from chunkeval.ui import reuse, run_page, runner, saving, selector, setup, setup_page, system_panel
+from chunkeval.core.schema import REPO_ROOT
+from chunkeval.ui import reuse, run_page, runner, saving, selector, setup, setup_page, subject, system_panel
 from test_ui_reuse import Source, heavy, opened_files
 from test_ui_system import make_world, net, procs, world  # noqa: F401  (fixtures: the system check's outside world)
+
+
+pytestmark = pytest.mark.usefixtures("repo_prompts_untouched")
 
 
 def page_script(services):
@@ -44,7 +49,8 @@ def services(ui_configs, tmp_path):
     ui_configs.write()
     return runner.Services(runner.Registry(), configs_dir=ui_configs.configs_dir, prefix=["py", "-m", "chunkeval.cli"],
                            status_fetcher=lambda path: runner.StatusResult(None, "no status here"),
-                           launcher=never_launch, data_root=tmp_path / "data_root")
+                           launcher=never_launch, data_root=tmp_path / "data_root",
+                           prompts_root=tmp_path / "prompts_root")
 
 
 def open_page(services):
@@ -1624,3 +1630,225 @@ def test_a_click_on_save_drops_what_was_said_of_the_last_one_also_when_the_form_
     save_button(at).click().run()                                   # no name: refused before anything is saved
     assert any("name" in e for e in errors(at))
     assert not at.success and copy_said(at) == []
+
+
+# --------------------------------------------------------------------------------------
+# The subject
+# --------------------------------------------------------------------------------------
+
+HOSPITAL = {"subject_collection": "contracts and policies of a hospital",
+            "subject_asker": "a hospital administrator",
+            "subject_details": "a department, a supplier, a contract, a year"}
+PROMPT_KEYS = ("qa_generation", "qa_critic", "rag_answer")
+ASK = "Are the new documents about the same subject? The prompts still describe the old one."
+NO_ONE_SUBJECT = ("No single subject can be read from the prompts of `default.yaml`. Empty fields keep them; filling "
+                  "in all three replaces them with new ones.")
+
+
+def subject_values(at) -> dict[str, str]:
+    return {field: at.text_input(key=key(at, field)).value for field in subject.FIELDS}
+
+
+def fill_subject(at, values=HOSPITAL):
+    for field, value in values.items():
+        at.text_input(key=key(at, field)).set_value(value)
+    at.run()
+    assert not at.exception, at.exception
+    return at
+
+
+def prompts_expander(at):
+    return [e for e in at.expander if e.label == "The prompts that would be saved"]
+
+
+def subject_captions(at) -> list[str]:
+    return [c.value for c in at.caption if re.search("[Tt]he prompts of|The subject can't be read", c.value)]
+
+
+def asked(at) -> bool:
+    return ASK in [i.value for i in at.info]
+
+
+def hand_written(services, tmp_path, change=lambda text: text + "\nMine.\n"):
+    """default.yaml with prompt files of its own, changed from the shipped ones."""
+    folder = tmp_path / "hand"
+    folder.mkdir()
+    for name in PROMPT_KEYS:
+        (folder / f"{name}.md").write_text(change((REPO_ROOT / "prompts" / f"{name}.md").read_text(encoding="utf-8")),
+                                           encoding="utf-8")
+    rewrite(services.configs_dir / "default.yaml",
+            lambda raw: raw["prompts"].update({name: str(folder / f"{name}.md") for name in PROMPT_KEYS}))
+    return folder
+
+
+def test_the_subject_comes_after_the_documents_with_the_sources_values(services):
+    at = open_page(services)
+    assert [s.value for s in at.subheader][:3] == ["Documents", "Subject", "Chunking"]
+    assert subject_values(at) == subject.SHIPPED
+    fields = [at.text_input(key=key(at, field)) for field in subject.FIELDS]
+    assert [f.label for f in fields] == ["What the collection is", "Who asks the questions",
+                                         "What makes a question specific"]
+    assert [f.proto.max_chars for f in fields] == [300, 300, 300]
+    assert all(f.help.startswith('Completes "') and "Example: " in f.help for f in fields)
+    assert any("to the question generator, the critic and the answer generator" in c.value for c in at.caption)
+    assert any("the wording of the prompts" in c.value for c in at.caption)
+    assert subject_captions(at) == [] and not asked(at) and prompts_expander(at) == []
+
+
+def test_without_a_known_subject_the_fields_are_empty_and_a_line_says_so(services, tmp_path):
+    hand_written(services, tmp_path)
+    at = open_page(services)
+    assert subject_values(at) == dict.fromkeys(subject.FIELDS, "")
+    assert subject_captions(at) == [NO_ONE_SUBJECT]
+    assert errors(at) == [] and changes(at) == [] and prompts_expander(at) == []
+    at.text_input(key=key(at, "subject_asker")).set_value("a nurse")
+    at.run()
+    assert "Subject: say what the collection is." in errors(at) and prompts_expander(at) == []
+    fill_subject(at)
+    assert errors(at) == [] and prompts_expander(at)
+
+
+@pytest.mark.parametrize("third", ["shipped", "another subject"])
+def test_made_prompts_that_dont_agree_get_the_same_line(services, tmp_path, third):
+    folder = tmp_path / "made"
+    folder.mkdir()
+    for name, text in subject.prompt_files(HOSPITAL).items():
+        (folder / f"{name}.md").write_text(text, encoding="utf-8")
+    paths = {name: str(folder / f"{name}.md") for name in PROMPT_KEYS}
+    if third == "shipped":
+        paths["rag_answer"] = str(REPO_ROOT / "prompts" / "rag_answer.md")
+    else:
+        other = subject.prompt_files({**HOSPITAL, "subject_asker": "a nurse"})
+        (folder / "rag_answer.md").write_text(other["rag_answer"], encoding="utf-8")
+    rewrite(services.configs_dir / "default.yaml", lambda raw: raw["prompts"].update(paths))
+    at = open_page(services)
+    assert subject_values(at) == dict.fromkeys(subject.FIELDS, "")
+    assert subject_captions(at) == [NO_ONE_SUBJECT]
+    assert errors(at) == [] and changes(at) == []
+
+
+def test_a_prompt_file_that_cant_be_read_is_named(services, tmp_path):
+    folder = hand_written(services, tmp_path)
+    (folder / "qa_critic.md").write_bytes(b"\xff\xfe")
+    at = open_page(services)
+    (line,) = subject_captions(at)
+    assert "qa\\_critic.md can't be read (UnicodeDecodeError)" in line and "No single subject" not in line
+
+
+def test_prompts_edited_since_they_were_made_are_said_to_lose_the_edits(services, tmp_path):
+    folder = tmp_path / "made"
+    folder.mkdir()
+    for name, text in subject.prompt_files(HOSPITAL).items():
+        (folder / f"{name}.md").write_text(text, encoding="utf-8")
+    rewrite(services.configs_dir / "default.yaml",
+            lambda raw: raw["prompts"].update({name: str(folder / f"{name}.md") for name in PROMPT_KEYS}))
+    at = open_page(services)
+    assert subject_values(at) == HOSPITAL and subject_captions(at) == []
+    path = folder / "rag_answer.md"
+    path.write_text(path.read_text(encoding="utf-8") + "\nBe brief.\n", encoding="utf-8")
+    at.run()
+    assert subject_values(at) == HOSPITAL
+    assert subject_captions(at) == ["The prompts of `default.yaml` were edited by hand or come from older templates. "
+                                    "Changing a field makes new prompts from the templates, without the edits."]
+
+
+def test_a_new_collection_with_an_unchanged_subject_asks_whether_it_is_the_same(services, tmp_path):
+    at = open_page(services)
+    at.text_input(key=key(at, "add_name")).set_value("theses")
+    at.run()
+    assert asked(at)
+    at.text_input(key=key(at, "subject_asker")).set_value(subject.SHIPPED["subject_asker"] + ".")
+    at.run()
+    assert asked(at)                                            # a full stop is no change
+    at.text_input(key=key(at, "subject_asker")).set_value("a nurse")
+    at.run()
+    assert not asked(at)
+    at.text_input(key=key(at, "subject_asker")).set_value(subject.SHIPPED["subject_asker"])
+    at.text_input(key=key(at, "add_name")).set_value("")
+    at.run()
+    assert not asked(at)
+    at.text_input(key=key(at, "add_folder")).set_value(str(tmp_path))
+    at.run()
+    assert asked(at)
+
+
+def test_the_new_prompts_are_shown_only_when_there_are_some(services):
+    at = open_page(services)
+    at.number_input(key=key(at, "target_tokens")).set_value(300)
+    at.run()
+    assert prompts_expander(at) == [] and not at.tabs
+    fill_subject(at)
+    assert prompts_expander(at)
+    assert [t.label for t in at.tabs] == ["Question generator", "Critic", "Answer generator"]
+    made = subject.prompt_files(HOSPITAL)
+    assert [t.code[0].value for t in at.tabs] == [made[name].rstrip("\n") for name in PROMPT_KEYS]
+    assert all(t.code[0].language in ("", None, "plaintext") for t in at.tabs)
+    assert "these settings decide what is in the data folder: Target tokens; Subject." in data_note(at) or (
+        "these settings decide what is in the data folder: Subject; Target tokens." in data_note(at))
+    assert not services.prompts_root.exists()                                   # nothing is written by drawing
+    fill_subject(at, subject.SHIPPED)
+    assert prompts_expander(at) == []
+
+
+def test_saving_a_subject_writes_the_prompts_and_names_their_folder(services, ui_configs):
+    at = fill_subject(open_page(services))
+    set_name(at, "hospital")
+    save_button(at).click().run()
+    assert not at.exception, at.exception
+    folder = services.prompts_root / "hospital"
+    assert sorted(p.name for p in folder.iterdir()) == sorted(f"{name}.md" for name in PROMPT_KEYS)
+    assert ui_configs.load("hospital").prompts.qa_critic == folder / "qa_critic.md"
+    (success,) = at.success
+    assert success.value.startswith("Wrote `") and success.value.endswith(
+        f"hospital.yaml` and its prompts in `{folder}`. The Run screen starts its stages.")
+    # The new experiment's form starts from its own subject, and unchanged it needs no new prompts.
+    assert at.selectbox(key="experiment").value == "hospital.yaml"
+    assert subject_values(at) == HOSPITAL and subject_captions(at) == [] and prompts_expander(at) == []
+
+
+def test_a_save_without_new_prompts_names_no_folder(services):
+    at = open_page(services)
+    set_name(at, "plain")
+    save_button(at).click().run()
+    (success,) = at.success
+    assert "prompts" not in success.value and not services.prompts_root.exists()
+
+
+def test_a_name_whose_prompt_folder_exists_is_refused_only_with_new_prompts(services):
+    (services.prompts_root / "taken").mkdir(parents=True)
+    before = configs_now(services)
+    at = open_page(services)
+    set_name(at, "taken")
+    assert errors(at) == []
+    fill_subject(at)
+    assert any("prompts_root/taken exists already".replace("_", r"\_") in e for e in errors(at))
+    save_button(at).click().run()
+    assert configs_now(services) == before and list((services.prompts_root / "taken").iterdir()) == []
+
+
+def test_a_broken_template_is_a_problem_of_the_form(services, tmp_path, monkeypatch):
+    shutil.copytree(REPO_ROOT / "prompts" / "templates", tmp_path / "templates")
+    (tmp_path / "templates" / "qa_critic.md").write_text("## system_passage\n{{subject}}\n", encoding="utf-8")
+    monkeypatch.setattr(subject, "TEMPLATES_DIR", tmp_path / "templates")
+    before = configs_now(services)
+    at = open_page(services)
+    assert errors(at) == []                                     # nothing of an unchanged subject needs them
+    fill_subject(at)
+    (problem,) = errors(at)
+    assert "qa\\_critic.md has an unknown marker" in problem and prompts_expander(at) == []
+    set_name(at, "hospital")
+    save_button(at).click().run()
+    assert not at.exception, at.exception
+    assert configs_now(services) == before and not services.prompts_root.exists()
+
+
+def test_the_preview_of_a_changed_subject_says_the_prompt_differs(services, study_data):
+    at = fill_subject(open_page(services))
+    assert preview_lines(at)[:2] == [
+        "- **Parsed documents:** copied for papers, reports.",
+        "- **Generated questions:** not copied: made with other settings: the generation prompt."]
+    set_name(at, "hospital")
+    save_button(at).click().run()
+    assert not at.exception, at.exception
+    (said,) = copy_said(at)
+    assert "its generated questions aren't copied: made with other settings: the generation prompt." in said

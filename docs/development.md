@@ -11,6 +11,7 @@ src/chunkeval/
 ├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
 │   ├── setup.py        the Setup screen's fields, what they make of a config, the data folder rule and the save; never imports streamlit
+│   ├── subject.py      an experiment's subject: its prompt files made from prompts/templates/, its query prompt, and the subject read back; never imports streamlit
 │   ├── reuse.py        what a new data folder takes over from the experiment it is made from, its preview, and the all-or-nothing save; never imports streamlit
 │   ├── saving.py       a save of both screens in a thread of its own: the buttons off meanwhile, its sidebar lines and outcome
 │   ├── setup_page.py   the Setup screen: draws only
@@ -51,6 +52,8 @@ src/chunkeval/
     ├── views.py        every table
     ├── plots.py, cases.py, report.py   figures, the case file, report.md
 ```
+
+**The prompts** are outside the package, in `prompts/` at the repo root: the three shipped files, `prompts/templates/`, the same three with `{{markers}}` for the subject, and `prompts/<experiment>/`, what the Setup screen made from the templates ([prompts on another subject](#configs-for-other-experiments)).
 
 **Conventions:**
 - **Always import with the full path,** for example `from chunkeval.core.store import write_jsonl` or `from chunkeval.qa.generation import QAPair`. Never use a bare `import config`, which only works by accident from inside the folder.
@@ -261,11 +264,20 @@ A base can extend another one. `runs/<run_id>/config.yaml` holds the merged resu
 | Weaviate collections | `weaviate.collection_template`: `{namespace}` is empty for `data/`, and the data dir's name elsewhere (`data/size512` gives `Size512_papers_sentence_overlap_v2`), or `weaviate.namespace` | the same |
 | Answer and judge caches | `paths.llm_cache_dir` (`data/llm_cache/`) | every config: a call is keyed by everything that decides it, so a hit is always the same call |
 | Retrieval files, answers, Ragas table, reports | `runs/<run_id>/` | one run |
-| Prompts | `prompts.*` | every config pointing at the file; the records hold its text's hash, not its path |
+| Prompts | `prompts.*` | every config pointing at the file; the records hold its text's hash, not its path. So two files with the same bytes count as the same prompt |
 
 One exception to the refusals: `retrieve` makes cached query vectors anew, without asking, when the query settings or the questions differ from those they were made with. The UI [locks it](ui.md#the-finished-study-is-read-only) where that would replace the finished study's.
 
 A data dir other than `data/` without `{namespace}` in the template is refused when the config loads: its `index --recreate` would replace the collections of `data/`. `weaviate.namespace: ""` shares them on purpose.
+
+**Prompts on another subject.** The Setup screen's [three subject fields](ui.md#the-subject) fill `prompts/templates/*.md` into `prompts/<experiment>/`; by hand it is the same as any prompt change: copy a file and point `prompts.*` at it. A template is the shipped prompt with these changes only: its own note above the first section, markers where the shipped one names the subject, and examples that aren't agricultural. `tests/test_ui_subject.py` holds every section line to the shipped one or to its list of reworded lines. A changed template gives other bytes for the same subject, so earlier experiments' questions aren't copied into new ones, and their files are shown as from older templates.
+
+**Adding a marker:**
+1. Give the field its marker in `subject.MARKERS` and the value the shipped prompts stand for in `subject.SHIPPED`.
+2. Write `{{marker}}` into the templates, in sections sent as is only (`system`, `system_passage`, `system_question`), never in a `string.Template` section, where a `$` in a value would break the stage.
+3. Add its label and the sentence for an empty field (`setup.SUBJECT_LABELS`, `SUBJECT_MISSING`), and its help on the form (`setup_page.SUBJECT_HELP`).
+
+A file's header names every marker, and reading it back needs all of them: files saved before the new marker then have no known subject (empty fields keep them).
 
 **1. Same documents, another setting.**
 - **A setting used after the question set** (retrieval mode, k, the RAG generator or its prompt, the judge, the Ragas sample, the analysis): a new `run_id` is enough.

@@ -8,7 +8,7 @@ widget keys carry what the form was made from (the experiment, a digest of its s
 starts fresh after a save, on another experiment or when the file changed; the values are kept for the session, so a
 half-filled form survives a visit to another screen.
 
-Reads:  everything `setup` and `reuse.preview` read
+Reads:  everything `setup` and `reuse.preview` read, the source's prompt files and the templates among it
 Writes: through `setup.save` only
 Used by: ui/app.py
 """
@@ -21,11 +21,20 @@ from typing import Any, Callable
 import streamlit as st
 
 from chunkeval.core import config
-from chunkeval.ui import reuse, run_page, runner, saving, selector, setup
+from chunkeval.ui import reuse, run_page, runner, saving, selector, setup, subject
 
 PREFIX = "setup:"               # every widget key of the form starts with it
 DRAWN = "setup_drawn"           # (experiment key, digest of its settings) the form was last drawn for
 _md = saving.md
+# The subject's fields: the sentence each completes in the prompts, and an example. Their labels are `setup`'s.
+SUBJECT_HELP = {
+    "subject_collection": 'Completes "a large collection of …". Example: contracts and policies of a hospital.',
+    "subject_asker": 'Completes "something … would ask". Example: a hospital administrator.',
+    "subject_details": 'Completes "at least one distinguishing detail: …". Example: a department, a supplier, a '
+                       "contract, a year.",
+}
+# The prompt files, by the role that reads each.
+PROMPT_ROLES = dict(zip(subject.NAMES, setup.LOCAL_ROLES.values()))
 
 
 def page() -> None:
@@ -143,6 +152,25 @@ def _documents(f: _Fields) -> None:
                               persist_state="session",
                               help="The rules of default.yaml. Everything keeps the whole text.")
     f.values["add_rule"] = chosen or None
+
+
+def _subject(f: _Fields) -> None:
+    st.subheader("Subject")
+    st.caption("These three describe the documents to the question generator, the critic and the answer generator. An "
+               "embedder that takes an instruction is told only what the collection is.")
+    for field, help in SUBJECT_HELP.items():
+        f.values[field] = st.text_input(setup.SUBJECT_LABELS[field], value=f.start[field], max_chars=subject.MAX_CHARS,
+                                        key=f.key(field), help=help, persist_state="session") or ""
+    found, name = f.source.subject, _code(f.source.name)
+    if (f.values["add_name"] or f.values["add_folder"]) and not setup.subject_changed(f.source, f.values):
+        st.info("Are the new documents about the same subject? The prompts still describe the old one.")
+    if found.values is None:
+        why = (f"The subject can't be read: {_md(found.unreadable)}." if found.unreadable else
+               f"No single subject can be read from the prompts of {name}.")
+        st.caption(f"{why} Empty fields keep them; filling in all three replaces them with new ones.")
+    elif found.edited:
+        st.caption(f"The prompts of {name} were edited by hand or come from older templates. Changing a field makes "
+                   "new prompts from the templates, without the edits.")
 
 
 def _chunking(f: _Fields) -> None:
@@ -367,6 +395,7 @@ def _form(svc: runner.Services, experiment: runner.Experiment) -> None:
     st.caption(f"The form starts from the settings of {_code(source.name)}. Saving makes a new config in "
                f"{_code(config.shown_path(svc.configs_dir))}; no existing file is changed.")
     _documents(f)
+    _subject(f)
     _chunking(f)
     _models(f, _configs(svc))
     _questions(f)
@@ -386,11 +415,11 @@ def _locked(planned: setup.Plan) -> str:
                    for reason, stages in reasons.items())
 
 
-def _preview(source: setup.Source, cfg) -> None:
+def _preview(source: setup.Source, planned: setup.Plan) -> None:
     """What saving would copy, part by part. An error costs one line."""
     try:
         lines = []
-        for part in reuse.preview(source.cfg, cfg):
+        for part in reuse.preview(source.cfg, planned.cfg, planned.prompts):
             reasons: dict[str, list[str]] = {}
             for corpus, why in part.not_copied:
                 reasons.setdefault(why, []).append(corpus)
@@ -423,7 +452,7 @@ def _data_folder(f: _Fields, planned: setup.Plan, name: str) -> bool:
                                 "new settings would make the same.")
         note.info(text if copy else f"{text} {run_page.NEW_DATA_NOTE}")
         if copy and planned.cfg is not None:
-            _preview(source, planned.cfg)
+            _preview(source, planned)
         return copy
     if planned.cfg is None:
         st.info("Which data folder it gets is decided once the problems below are fixed.")
@@ -449,8 +478,8 @@ def _changes(source: setup.Source, planned: setup.Plan) -> None:
 
 def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> None:
     source = f.source
-    st.caption("Not on this form: the seed, parsing details, the fuzzy match threshold, the prompts, new embedding "
-               "models and server settings. Anything else can be added to the saved file by hand: "
+    st.caption("Not on this form: the seed, parsing details, the fuzzy match threshold, the wording of the prompts, "
+               "new embedding models and server settings. Anything else can be added to the saved file by hand: "
                + _code(f"{config.shown_path(svc.configs_dir)}/{_typed_name(f) or setup.NAME_PLACEHOLDER}.yaml"))
     st.subheader("Review")
     review, folder = st.container(), st.container()
@@ -460,10 +489,10 @@ def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> No
     own = False
     with folder:
         st.markdown("**Data folder**")
-        if setup.plan(source, f.values).builds == []:          # nothing forces one: the user's choice
+        if setup.plan(source, f.values, prompts_root=svc.prompts_root).builds == []:    # no force: the user's choice
             own = st.checkbox("A data folder of its own", key=f.key("own_data"), persist_state="session",
                               help=run_page.OWN_FOLDER_NOTE)
-    planned = setup.plan(source, f.values, name, own)
+    planned = setup.plan(source, f.values, name, own, svc.prompts_root)
     with folder:
         copy = _data_folder(f, planned, name)
 
@@ -471,10 +500,17 @@ def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> No
         _changes(source, planned)
         with st.expander("The file that would be saved"):
             st.code(planned.text, language="yaml", wrap_lines=True)
+        if planned.prompts:
+            with st.expander("The prompts that would be saved"):
+                for tab, key in zip(st.tabs(list(PROMPT_ROLES.values())), PROMPT_ROLES):
+                    with tab:
+                        st.code(planned.prompts[key], language=None, wrap_lines=True)
 
     said = saving.said("setup", experiment.key)
     if said and said["made"]:
-        st.success(f"Wrote {_code(said['made']['file'])}. The Run screen starts its stages.")
+        folder = said["made"].get("prompts")
+        prompts = f" and its prompts in {_code(folder)}" if folder else ""
+        st.success(f"Wrote {_code(said['made']['file'])}{prompts}. The Run screen starts its stages.")
         saving.draw_copied(said["made"]["copied"])
     errors = st.container()
     waiting = saving.waiting(name, f.key("save"))
@@ -486,7 +522,7 @@ def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> No
     problems = list(planned.problems)
     if not waiting and (name or clicked):       # during a save its own name may exist already
         wrong = setup.name_problem(svc.configs_dir, source, name, planned.own_data, svc.data_root, planned.cfg,
-                                   svc.default_config)
+                                   svc.default_config, svc.prompts_root, planned.prompts is not None)
         if wrong:
             problems.append(wrong)
     if clicked and not problems:
@@ -494,9 +530,11 @@ def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> No
 
         def work() -> dict[str, Any]:
             path = setup.save(svc.configs_dir, source, f.values, name, own, svc.data_root, svc.default_config,
-                              on_copy=copied.append if copy else None)
+                              on_copy=copied.append if copy else None, prompts_root=svc.prompts_root)
+            folder = (svc.prompts_root or subject.PROMPTS_DIR) / name
             return {"key": runner.experiment_key(path, svc.configs_dir), "file": config.shown_path(path),
-                    "copied": copied[0] if copied else None}
+                    "copied": copied[0] if copied else None,
+                    "prompts": config.shown_path(folder) if planned.prompts is not None else None}
 
         saving.save("setup", name, experiment.key, work, copy)
     failed = said["why"] if said and said["why"] else []

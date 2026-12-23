@@ -8,13 +8,19 @@ whose value the user changed set in them, so an untouched setting, one the form 
 is. The file holds their difference to `configs/default.yaml` (`overlay`, the inverse of `config.merge_config`) and
 `extends: default.yaml`. It is only ever a new file: no config is edited or overwritten.
 
+The subject. Three fields say what the documents are about (`subject.py`). While they are as the source's prompts have
+them, the new experiment keeps the source's prompt files and query prompts. A changed one gives it prompt files of its
+own, `prompts/<name>/`, made from the templates. An embedder that takes an instruction is told only what the collection
+is, so only a changed collection gives it a new query prompt.
+
 The data folder. A new experiment whose changes decide what is in the data folder (`building_changes`) gets
 `data/<name>`, so it never replaces what another experiment built; otherwise it keeps the folder of the experiment it
 starts from, unless the user asks for one of its own.
 
-Reads:  configs/*.yaml, the folders of the documents (their PDFs are counted)
-Writes: configs/<name>.yaml (`save`), never over an existing file, and, when asked to copy into it, the new
-        experiment's data folder (ui/reuse.py)
+Reads:  configs/*.yaml, the folders of the documents (their PDFs are counted), the source's prompt files and the
+        templates (ui/subject.py)
+Writes: configs/<name>.yaml (`save`), never over an existing file; for a changed subject prompts/<name>/, a folder
+        that wasn't there; and, when asked to copy into it, the new experiment's data folder (ui/reuse.py)
 Used by: ui/setup_page.py
 """
 from __future__ import annotations
@@ -25,6 +31,7 @@ import json
 import math
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, get_args
@@ -35,7 +42,7 @@ from pydantic import ValidationError
 from chunkeval.core import config
 from chunkeval.core.schema import REPO_ROOT, Config, QuestionType
 from chunkeval.corpus import parsing
-from chunkeval.ui import runner
+from chunkeval.ui import runner, subject
 
 if TYPE_CHECKING:
     from chunkeval.ui.reuse import Copied            # reuse imports this module
@@ -101,8 +108,13 @@ FIELDS: dict[str, tuple[str, str]] = {
     "sample_per_corpus": ("ragas.sample_per_corpus", "Judged questions per collection"),
     "max_cost_usd": ("ragas.max_cost_usd", "Cost cap (USD)"),
 }
+SUBJECT = "Subject"                         # what the form calls the prompts and query prompts its fields change
+SUBJECT_MISSING = {"subject_collection": "say what the collection is", "subject_asker": "say who asks the questions",
+                   "subject_details": "say what makes a question specific"}
+SUBJECT_LABELS = {"subject_collection": "What the collection is", "subject_asker": "Who asks the questions",
+                  "subject_details": "What makes a question specific"}
 LABELS = {
-    **dict(FIELDS.values()),
+    **dict(FIELDS.values()), "prompts": SUBJECT,
     "paths.corpora": "Documents", "parsing.body": "Documents (part kept)", "ragas.prices": "Judge price",
     "paths": "Paths", "parsing": "Parsing", "embedding": "Embedders", "chunking": "Chunking", "llm": "Models",
     "qa": "Questions", "retrieval": "Retrieval", "ragas": "Judge budget", "analysis": "Analysis",
@@ -133,7 +145,8 @@ class Source:
     settings: dict[str, Any]    # the config as a plain dict, `extends` applied, without its nulls
     cfg: Config                 # the same, validated: defaults filled in, paths absolute
     base: dict[str, Any]        # configs/default.yaml as a plain dict
-    digest: str                 # of `settings`: it changes when the file (or one it extends) changes what it says
+    digest: str                 # of `settings` and the subject: it changes when what the file says changes
+    subject: subject.Found      # what its prompt files say the documents are about
 
 
 def _without_nulls(value: Any) -> Any:
@@ -160,9 +173,10 @@ def load_source(configs_dir: Path, path: Path) -> Source:
         cfg = config.load_config(path)
     except Exception as e:
         raise SetupError(f"{config.shown_path(path)} can't be loaded: {type(e).__name__}: {e}") from e
-    digest = hashlib.sha1(json.dumps(settings, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:10]
+    found = subject.read(cfg.prompts)
+    digest = hashlib.sha1(json.dumps([settings, found.values], sort_keys=True, default=str).encode("utf-8"))
     name = path.name if path.parent == configs_dir else config.shown_path(path)
-    return Source(path, name, settings, cfg, base, digest)
+    return Source(path, name, settings, cfg, base, digest.hexdigest()[:10], found)
 
 
 # --------------------------------------------------------------------------------------
@@ -171,7 +185,7 @@ def load_source(configs_dir: Path, path: Path) -> Source:
 
 def defaults(source: Source) -> dict[str, Any]:
     """Every field's value as the source has it: what the form starts with. The judge's price isn't one of them, it
-    goes by the judge chosen (`price_of`)."""
+    goes by the judge chosen (`price_of`). The subject's fields are empty when the source's prompts don't tell it."""
     dumped = source.cfg.model_dump(mode="json")
     values: dict[str, Any] = {}
     for field, (key, _) in FIELDS.items():
@@ -180,6 +194,7 @@ def defaults(source: Source) -> dict[str, Any]:
             value = value[part]
         values[field] = NOT_SENT if field.endswith("effort") and value is None else value
     values.update(corpora=list(source.cfg.paths.corpora), add_name="", add_folder="", add_rule=None)
+    values.update(source.subject.values or dict.fromkeys(subject.FIELDS, ""))
     return values
 
 
@@ -310,6 +325,37 @@ def _add_collection(source: Source, settings: dict, values: dict) -> list[str]:
 
 
 # --------------------------------------------------------------------------------------
+# The subject
+# --------------------------------------------------------------------------------------
+
+def _typed_subject(source: Source, values: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """The subject's fields as typed and as the source has them, both cleaned; a field left out is unchanged."""
+    start = source.subject.values or dict.fromkeys(subject.FIELDS, "")
+    return {field: subject.clean(values.get(field, start[field])) for field in subject.FIELDS}, start
+
+
+def subject_changed(source: Source, values: dict[str, Any]) -> bool:
+    """Whether a field of the subject differs from what the source's prompts say."""
+    typed, start = _typed_subject(source, values)
+    return typed != start
+
+
+def changed_subject(source: Source, values: dict[str, Any]) -> tuple[dict[str, str] | None, list[str]]:
+    """The subject to make new prompts for, and what is wrong with the fields. (None, []) while they are as the source
+    has them; a changed subject needs all three."""
+    typed, start = _typed_subject(source, values)
+    if typed == start:
+        return None, []
+    problems = []
+    for field, value in typed.items():
+        if not value:
+            problems.append(f"{SUBJECT}: {SUBJECT_MISSING[field]}.")
+        elif len(value) > subject.MAX_CHARS:
+            problems.append(f"{SUBJECT}: \"{SUBJECT_LABELS[field]}\" takes at most {subject.MAX_CHARS} characters.")
+    return (None if problems else typed), problems
+
+
+# --------------------------------------------------------------------------------------
 # The new settings
 # --------------------------------------------------------------------------------------
 
@@ -353,8 +399,9 @@ def _k_values(chosen: list) -> tuple[list, list[str]]:
 def new_settings(source: Source, values: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """The source's settings with the changed fields set, and what is wrong with them that the schema doesn't say (or
     doesn't say readably). `values`: field -> value, as `defaults` names them; a field left out is unchanged. The
-    judge's price (price_input, price_output) is the source's for the chosen judge when left out. The data folder and
-    the run_id aren't set here (`plan`)."""
+    judge's price (price_input, price_output) is the source's for the chosen judge when left out. A changed collection,
+    with all three fields of the subject in order, sets the query prompts. The data folder, the run_id and the prompt
+    files aren't set here (`plan`)."""
     start = defaults(source)
     values = {**start, **values}
     problems: list[str] = []
@@ -396,6 +443,14 @@ def new_settings(source: Source, values: dict[str, Any]) -> tuple[dict[str, Any]
         _set(settings, key, value)
     if values["primary"] != start["primary"] or values["secondary"] != start["secondary"]:
         _set(settings, "retrieval.embedders", [values["primary"], *values["secondary"]])
+
+    chosen, wrong = changed_subject(source, values)
+    problems += wrong
+    typed, known = _typed_subject(source, values)
+    if chosen and typed["subject_collection"] != known["subject_collection"]:
+        for model in settings["embedding"]["models"].values():
+            if subject.takes_instruction(model["query_prompt"]):
+                model["query_prompt"] = subject.query_prompt(chosen["subject_collection"])
 
     # Checks of the lists and of the fields that depend on each other
     for field in ("methods", "overlap", "question_types", "k_values"):
@@ -447,6 +502,8 @@ def new_settings(source: Source, values: dict[str, Any]) -> tuple[dict[str, Any]
 def _label(key: str) -> str:
     """The label of a dotted key: the longest one of LABELS that it starts with, else the key."""
     parts = key.split(".")
+    if parts[:2] == ["embedding", "models"] and parts[-1] == "query_prompt":
+        return SUBJECT
     for end in range(len(parts), 0, -1):
         found = LABELS.get(".".join(parts[:end]))
         if found:
@@ -569,18 +626,40 @@ class Plan:
     own_data: bool                      # the data folder is data/<name>
     changes: list[tuple[str, str, str]]
     text: str                           # the file, with <name> while there is no usable name
+    prompts: dict[str, str] | None      # the texts of its own prompt files (`subject.prompt_files`); None: the source's
 
 
-def plan(source: Source, values: dict[str, Any], name: str = "", own_data: bool = False) -> Plan:
-    """What the form's `values` make, under `name`; `own_data`: the user asked for a data folder of its own. Reads
-    only."""
+def plan(source: Source, values: dict[str, Any], name: str = "", own_data: bool = False,
+         prompts_root: Path | None = None) -> Plan:
+    """What the form's `values` make, under `name`; `own_data`: the user asked for a data folder of its own.
+    `prompts_root`: where the folder of its own prompt files goes (tests; None: the repo's prompts/). Reads only."""
     settings, problems = new_settings(source, values)
     usable = runner.name_allowed(name)
     run_id = name if usable else STAND_IN
     settings["run_id"] = run_id
+
+    prompts, files = None, {}           # the new experiment's own prompt files: their texts and where they go
+    chosen, _ = changed_subject(source, values)
+    if chosen:
+        try:
+            prompts = subject.prompt_files(chosen)
+        except subject.SubjectError as e:
+            problems.append(str(e))
+        else:
+            folder = (prompts_root or subject.PROMPTS_DIR) / (name if usable else NAME_PLACEHOLDER)
+            files = {key: folder / f"{key}.md" for key in prompts}
+
+    def checked() -> tuple[Config | None, list[str]]:
+        """`check`, with the source's prompt files, since a config's must exist; the new ones are put in after."""
+        found, wrong = check(settings)
+        if found is not None:
+            for key, path in files.items():
+                setattr(found.prompts, key, path)
+        return found, wrong
+
     cfg, builds = None, None
     if not problems:
-        cfg, problems = check(settings)
+        cfg, problems = checked()
     if cfg is not None:
         builds = building_changes(cfg, source.cfg)
     own = bool(builds) or own_data
@@ -590,50 +669,96 @@ def plan(source: Source, values: dict[str, Any], name: str = "", own_data: bool 
         (settings.get("embedding") or {}).pop("cache_dir", None)
         (settings.get("weaviate") or {}).pop("namespace", None)
         if cfg is not None:
-            cfg, problems = check(settings)
+            cfg, problems = checked()
     if cfg is not None:
         problems = _same_file_names(cfg, source.cfg)
+    for key, path in files.items():
+        settings["prompts"][key] = config.shown_path(path)
 
     shown = copy.deepcopy(settings)
     if not usable:
         shown["run_id"] = NAME_PLACEHOLDER
         if own:
             shown["paths"]["data_dir"] = f"data/{NAME_PLACEHOLDER}"
-    return Plan(settings, cfg, problems, builds, own, changed_settings(source, shown), file_text(source, shown))
+    return Plan(settings, cfg, problems, builds, own, changed_settings(source, shown), file_text(source, shown),
+                prompts)
 
 
 def name_problem(configs_dir: Path, source: Source, name: str, own_data: bool, data_root: Path | None = None,
-                 cfg: Config | None = None, extra: Path | None = None) -> str | None:
+                 cfg: Config | None = None, extra: Path | None = None, prompts_root: Path | None = None,
+                 new_prompts: bool = False) -> str | None:
     """Why `name` can't be the new experiment's, or None (`runner.check_new_name`). `cfg`: the new experiment's
-    config, when the settings pass (`Plan.cfg`). `extra`: the `--config` of `chunkeval ui`."""
+    config, when the settings pass (`Plan.cfg`). `extra`: the `--config` of `chunkeval ui`. `new_prompts`: it gets
+    prompt files of its own (`Plan.prompts`), so nothing may be where their folder goes, under `prompts_root`."""
     if not name:
         return "Name: give the new experiment a name."
     try:
         runner.check_new_name(configs_dir, cfg or source.cfg, name, own_data, data_root, source.path, extra)
     except (runner.ExperimentError, OSError) as e:          # OSError: such as a name too long for a file
         return f"Name: {e}"
+    folder = (prompts_root or subject.PROMPTS_DIR) / name
+    if new_prompts and os.path.lexists(folder):
+        return f"Name: {config.shown_path(folder)} exists already, and the new experiment's prompts would go there"
     return None
+
+
+def _write_prompts(folder: Path, texts: dict[str, str]) -> None:
+    """Make `folder`, never over an existing one, with the experiment's prompt files. All of them, or no folder."""
+    shown = config.shown_path(folder)
+    nothing = f"the prompt files couldn't be written to {shown}, so nothing was saved"
+    try:
+        folder.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise runner.ExperimentError(f"{nothing}: {e}") from e
+    try:
+        folder.mkdir()
+    except FileExistsError:
+        raise runner.ExperimentError(f"{shown} exists already") from None
+    except OSError as e:
+        raise runner.ExperimentError(f"{nothing}: {e}") from e
+    try:                                            # from here on the folder is one this call made
+        for key, text in texts.items():
+            (folder / f"{key}.md").write_bytes(text.encode("utf-8"))
+    except BaseException as e:
+        shutil.rmtree(folder, ignore_errors=True)
+        if isinstance(e, OSError):
+            raise runner.ExperimentError(f"{nothing}: {e}") from e
+        raise
 
 
 def save(configs_dir: Path, source: Source, values: dict[str, Any], name: str, own_data: bool = False,
          data_root: Path | None = None, extra: Path | None = None,
-         on_copy: Callable[[Copied], None] | None = None) -> Path:
+         on_copy: Callable[[Copied], None] | None = None, prompts_root: Path | None = None) -> Path:
     """Write `configs_dir/<name>.yaml` from the form and return it. Raises Refused when the settings or the name don't
-    pass, and runner.ExperimentError when the file can't be made; nothing is written then. Never over an existing
+    pass, and runner.ExperimentError when a file can't be made; nothing is written then. Never over an existing
     file.
+
+    For a changed subject, `<prompts_root>/<name>/` is made first, since the config and the copy read the prompts; when
+    anything after that fails, it is removed again.
 
     `on_copy`: when the new experiment gets a data folder of its own, copy into it what is still valid in the source's
     (`reuse`), and call `on_copy` with what was copied once the experiment is saved."""
-    planned = plan(source, values, name, own_data)
-    wrong_name = name_problem(configs_dir, source, name, planned.own_data, data_root, planned.cfg, extra)
+    planned = plan(source, values, name, own_data, prompts_root)
+    wrong_name = name_problem(configs_dir, source, name, planned.own_data, data_root, planned.cfg, extra, prompts_root,
+                              planned.prompts is not None)
     problems = [*planned.problems, *([wrong_name] if wrong_name else [])]
     if problems:
         raise Refused(problems)
     target = configs_dir / f"{name}.yaml"
-    if not (planned.own_data and on_copy):
-        return runner.write_experiment(target, planned.text)
+    folder = None
+    if planned.prompts is not None:
+        folder = (prompts_root or subject.PROMPTS_DIR) / name
+        _write_prompts(folder, planned.prompts)
+    try:
+        if not (planned.own_data and on_copy):
+            return runner.write_experiment(target, planned.text)
 
-    from chunkeval.ui import reuse
+        from chunkeval.ui import reuse
 
-    on_copy(reuse.save_with_copy(target, planned.text, name, planned.cfg, source.cfg, data_root))
+        copied = reuse.save_with_copy(target, planned.text, name, planned.cfg, source.cfg, data_root)
+    except BaseException:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+    on_copy(copied)
     return target

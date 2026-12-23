@@ -9,13 +9,14 @@ It starts Streamlit on `127.0.0.1` only, with its telemetry and the email prompt
 
 ## The Setup screen
 
-A form for a new experiment, in place of writing its YAML by hand. It starts from the settings of the experiment chosen in the selector (the finished study's config is a normal starting point) and saves what was changed as a new `configs/<name>.yaml`. **It only ever makes something new:** that file and, for an experiment with a data folder of its own, the folder with copies of [what is still valid](#what-a-new-data-folder-takes-over). No config or data file is edited or overwritten. It starts nothing, takes no lock and makes no network request. There is no form without `configs/default.yaml`, or when it can't be loaded, since every saved file extends it; a selected config that can't be loaded shows its error and nothing else.
+A form for a new experiment, in place of writing its YAML by hand. It starts from the settings of the experiment chosen in the selector (the finished study's config is a normal starting point) and saves what was changed as a new `configs/<name>.yaml`. **It only ever makes something new:** that file, for a changed [subject](#the-subject) the folder `prompts/<name>/` and, for an experiment with a data folder of its own, the folder with copies of [what is still valid](#what-a-new-data-folder-takes-over). No config, prompt or data file is edited or overwritten. It starts nothing, takes no lock and makes no network request. There is no form without `configs/default.yaml`, or when it can't be loaded, since every saved file extends it; a selected config that can't be loaded shows its error and nothing else.
 
 **The fields,** each starting with the source's value:
 
 | Group | Fields |
 |---|---|
 | Documents | which of the source's collections to include (at least one), each with its folder and number of PDFs; one new collection per save: its name, its folder (relative to the repo, absolute or with `~`; it must hold at least one PDF, and none with the file name of a PDF in another included collection, which `parse` would refuse) and which part of each document to keep: everything, or one of `default.yaml`'s `parsing.body` rules. The documents must be in English |
+| Subject | what the collection is, who asks the questions, what makes a question specific ([the subject](#the-subject)) |
 | Chunking | methods, overlap, target and maximum tokens, overlap ratio, minimum section tokens, the setup everything is compared with (`analysis.baseline`) |
 | Models | the primary embedder and the ones to compare with (`retrieval.embedders` follows); for the question generator, the critic and the answer generator: model (a name can be typed), temperature, maximum tokens (empty: no limit), reasoning effort ("not sent" leaves it out); for the judge: where it runs, model, temperature, reasoning effort |
 | Questions | documents per collection, questions per document, passage sizes, share of two-paragraph questions, question types, the critic's minimum score, duplicate threshold |
@@ -24,7 +25,7 @@ A form for a new experiment, in place of writing its YAML by hand. It starts fro
 
 The primary embedder can't be compared with itself, and the baseline must be a setup of the chosen methods and overlaps. So changing the primary, a method or an overlap can hide what was chosen in those two fields. It stays chosen, and comes back when the change is undone.
 
-**Only the judge may be paid,** since the UI asks to confirm a price only for `eval`: the three local roles are always on Ollama here, and a source that has one on another provider can't be saved from. Not on the form: the seed, parsing details, the fuzzy match threshold, the prompts, new embedding models and server settings. They can be added to the saved file by hand.
+**Only the judge may be paid,** since the UI asks to confirm a price only for `eval`: the three local roles are always on Ollama here, and a source that has one on another provider can't be saved from. Not on the form: the seed, parsing details, the fuzzy match threshold, the wording of the prompts, new embedding models and server settings. They can be added to the saved file by hand.
 
 **How the file is made** (`ui/setup.py`). The source is read as a plain dict with its `extends` chain applied, and only the fields whose value the user changed are set in it, so a setting the form doesn't show stays as the source has it. The file holds the difference to `default.yaml`, whatever the source is (`setup.overlay`, the inverse of `config.merge_config`):
 ```yaml
@@ -38,11 +39,37 @@ chunking:
 ```
 It is opened for creation only, then loaded as any config is; one that can't be written in full or doesn't pass is removed again.
 
-**At the bottom** are a review of every setting that differs from the source (now and new), the text of the file that would be saved, the data folder, the name and "Save as a new experiment". The settings are checked as they are filled in, by the schema and by the form's own rules, and each problem is a sentence by the button. A click with a problem saves nothing and says why. A name is refused as in [a refused stage](#a-refused-stage)'s new experiment.
+**At the bottom** are a review of every setting that differs from the source (now and new), the text of the file that would be saved, for a changed subject the texts of the prompts that would be saved (a tab each for the question generator, the critic and the answer generator), the data folder, the name and "Save as a new experiment". The settings are checked as they are filled in, by the schema and by the form's own rules, and each problem is a sentence by the button. A click with a problem saves nothing and says why. A name is refused as in [a refused stage](#a-refused-stage)'s new experiment and, when new prompts are to be written, when `prompts/<name>` exists already, file or folder (so `templates` can't be the name).
 
-**The data folder.** When a change decides what is in the data folder, the new experiment gets one of its own, `data/<name>`, and the page names the settings. Every setting counts but these: `run_id`, `paths.data_dir`, `runs_dir` and `llm_cache_dir`, `retrieval`, `ragas`, `analysis`, `ollama`, the answer generator, the judge and the answer prompt. A collection only left out builds nothing either. What is still valid is [copied into it](#what-a-new-data-folder-takes-over); without that it starts empty, so every stage runs again from parse. Without such a change the experiment keeps the source's data folder, unless "A data folder of its own" is ticked. With a folder of its own, `embedding.cache_dir` and `weaviate.namespace` are left out, so it has its own vectors and collections; a name whose folder or collections another config has is refused, so nothing is shared. An experiment that keeps the finished study's folder has [locked stages](#the-finished-study-is-read-only), which the page says.
+**The data folder.** When a change decides what is in the data folder, the new experiment gets one of its own, `data/<name>`, and the page names the settings. Every setting counts but these: `run_id`, `paths.data_dir`, `runs_dir` and `llm_cache_dir`, `retrieval`, `ragas`, `analysis`, `ollama`, the answer generator, the judge and the answer prompt. A changed subject changes the generator's and the critic's prompts, so it always gets a folder of its own; the page calls those settings and the query prompts "Subject". A collection only left out builds nothing either. What is still valid is [copied into it](#what-a-new-data-folder-takes-over); without that it starts empty, so every stage runs again from parse. Without such a change the experiment keeps the source's data folder, unless "A data folder of its own" is ticked. With a folder of its own, `embedding.cache_dir` and `weaviate.namespace` are left out, so it has its own vectors and collections; a name whose folder or collections another config has is refused, so nothing is shared. An experiment that keeps the finished study's folder has [locked stages](#the-finished-study-is-read-only), which the page says.
 
-**After a save** the new experiment is selected, the page says which file it wrote and [what it copied](#what-a-new-data-folder-takes-over), and the Run screen starts its stages. A half-filled form survives a visit to another screen. It starts fresh after a save, when another experiment is selected, and when the source file changed on disk (the page says so).
+**After a save** the new experiment is selected, the page says which file it wrote, the prompt folder when it made one, and [what it copied](#what-a-new-data-folder-takes-over), and the Run screen starts its stages. A half-filled form survives a visit to another screen. It starts fresh after a save, when another experiment is selected, and when the source file changed on disk (the page says so).
+
+### The subject
+
+The shipped prompts say that the collection is agricultural research, and Qwen's query prompt that it is scientific papers and reports. Three fields replace that for documents on another subject (`ui/subject.py`):
+
+| Field | Marker | For the shipped prompts |
+|---|---|---|
+| What the collection is | `{{collection}}` | agricultural research papers and reports |
+| Who asks the questions | `{{asker}}` | a researcher or practitioner in agriculture |
+| What makes a question specific | `{{details}}` | a crop or variety, a place, an organisation or programme, a method, a year or period |
+
+Each value is put on one line and loses its trailing spaces and `.,;`, everywhere the same way, so an added full stop is no change. A changed subject needs all three, each at most 300 characters.
+
+**Unchanged fields change nothing:** the new experiment keeps the source's prompt files and query prompts.
+
+**A changed field** gives the experiment prompts of its own: `prompts/<name>/qa_generation.md`, `qa_critic.md` and `rag_answer.md`, and `prompts.*` in its config pointing at them. Each is a short header, which names the three values, and the template from `prompts/templates/` filled with them. The templates are the shipped prompts without the agriculture: the same rules, with the markers where the shipped ones name the subject, and examples from a made-up collection on another one.
+
+**A changed collection** also gives a new `query_prompt` to every embedder of the source whose query prompt has the form `Instruct: …\nQuery:` (Qwen's): `Instruct: Given a question about {{collection}}, retrieve the passages that contain the evidence answering the question\nQuery:`. Others, such as bge-m3's empty one, stay. The asker and the details aren't part of it, so changing only those leaves the query prompts as the source has them. Where the source has no known subject, a filled-in collection counts as changed.
+
+**The same subject gives the same files,** byte for byte: the header doesn't name the experiment. The stages record a hash of each prompt file, so a later experiment on the same subject can copy the questions.
+
+**What the fields show** for the source: the shipped values when its three prompt files are the shipped ones; the values its headers name when the templates made them (and then a line says so when the files aren't what the templates give for those values: edited by hand since, or from older templates, and changing a field makes new ones without the edits); else they are empty, with a line that says why, and empty fields keep the source's prompts. When a collection of documents is added and the subject is unchanged, the page asks whether the new documents are about the same one.
+
+A template that is missing, can't be read or has an unknown marker is a problem of the form that names it; an experiment with an unchanged subject can still be saved.
+
+The templates were not tried with a model yet: read the questions `filter-qa` keeps for a new subject before trusting them.
 
 ### What a new data folder takes over
 
@@ -67,14 +94,15 @@ Nothing else is copied: no chunks, no vectors of chunks or queries, no collectio
 
 **All or nothing.** The folder is filled under a hidden name, `data/.<name>.<random>`, renamed to `data/<name>`, and only then is the config written. When the save fails (a full disk, the rename, the config, a stage that started meanwhile), what it made is removed. With nothing to copy, no folder is made.
 
-**Stopping the UI during a save is not such a failure.** The save runs in a background thread, which ends with the process (Ctrl+C on `chunkeval ui` too), and nothing is cleaned up. Delete by hand what is left; it holds only copies:
+**Stopping the UI during a save is not such a failure.** The save runs in a background thread, which ends with the process (Ctrl+C on `chunkeval ui` too), and nothing is cleaned up. Delete by hand what is left; it holds only copies and the new prompts:
 
 - `data/.<name>.<random>`, the hidden folder, when it stopped during the copy;
-- `data/<name>` without a `configs/<name>.yaml`, when it stopped between the rename and the config. That name is refused as "exists already" until the folder is deleted.
+- `data/<name>` without a `configs/<name>.yaml`, when it stopped between the rename and the config. That name is refused as "exists already" until the folder is deleted;
+- `prompts/<name>/` without a `configs/<name>.yaml`. It is made before the copy, and keeps that name from a changed subject until deleted.
 
 **Not while a stage writes the source.** While `parse`, `gen-qa`, `filter-qa` or `remove-corpus` runs, a stage runs whose details can't be read, or the lock can't be read, the save is refused: wait for it to end, or untick the copy. It is checked before the copy and again before the rename. Other stages, such as `answer`, don't block, and without the copy there is no check.
 
-**The preview** (on this form only), under the checkbox: for the parsed documents, the generated and the kept questions, the collections each will be copied for, or why not. It is drawn with every change, so it reads the two records, the prompts and the titles file (`parsing.title_overrides`) and lists the folders of PDFs and parsed documents, but opens no PDF, parsed document or `.jsonl`; each document and question is checked when saving. With a titles file that can't be used no document can be checked, so nothing is promised. For documents it compares the parse settings of the source's config and the new one. For questions it also works out from the file names which documents `gen-qa` would ask (`qa.docs_per_corpus`): when some recorded ones drop out, only part of the generated questions is copied, and no kept ones.
+**The preview** (on this form only), under the checkbox: for the parsed documents, the generated and the kept questions, the collections each will be copied for, or why not. It is drawn with every change, so it reads the two records, the prompts and the titles file (`parsing.title_overrides`) and lists the folders of PDFs and parsed documents, but opens no PDF, parsed document or `.jsonl`; each document and question is checked when saving. The new prompts of a changed subject aren't written yet, so the records are compared with the hashes of their texts. With a titles file that can't be used no document can be checked, so nothing is promised. For documents it compares the parse settings of the source's config and the new one. For questions it also works out from the file names which documents `gen-qa` would ask (`qa.docs_per_corpus`): when some recorded ones drop out, only part of the generated questions is copied, and no kept ones.
 
 **A click on Save** starts the save in a thread of its own (`ui/saving.py`) and redraws the page at once, so nothing done during the copy stops it. Until it has ended:
 

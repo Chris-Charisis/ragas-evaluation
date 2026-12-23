@@ -13,16 +13,19 @@ written (`save_with_copy`); when anything fails, what this call made is removed.
 writes what is copied.
 
 `preview` says what a save would copy, from the settings, the records, the titles file and the names of the files
-alone, so it is cheap enough for every draw of the Setup screen.
+alone, so it is cheap enough for every draw of the Setup screen. Prompt files the save has yet to write are given to it
+as texts.
 
 No Streamlit here, and `chunkeval.qa` is imported inside the functions that need it.
 
-Reads:  the source's data folder (parsed/, qa/) and vector cache (dedup/), the PDFs, the prompts, the lock
+Reads:  the source's data folder (parsed/, qa/) and vector cache (dedup/), the PDFs, the prompts (the preview, for new
+        ones, the templates in their place), the lock
 Writes: <data root>/<name>/ (parsed/, qa/, embeddings/dedup/) and configs/<name>.yaml
 Used by: ui/setup.py, ui/runner.py (`new_experiment`), ui/setup_page.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -30,6 +33,7 @@ import shutil
 import zlib
 from collections import Counter
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,7 +42,7 @@ from chunkeval.core import config, data_record, lock
 from chunkeval.core.schema import REPO_ROOT, Config
 from chunkeval.core.store import filter_jsonl, read_jsonl, write_json
 from chunkeval.corpus import embedding, parsing
-from chunkeval.ui import runner, setup
+from chunkeval.ui import runner, setup, subject
 
 LABEL = "Copy the documents and questions that are still valid"      # the checkbox of both screens
 WRITERS = ("parse", "gen-qa", "filter-qa", "remove-corpus")         # the stages that write what is copied
@@ -115,21 +119,29 @@ def _differing(recorded: dict, current: dict) -> str | None:
     return "; ".join(dict.fromkeys(map(_setting_name, keys))) or "other settings"
 
 
-def _generated_change(cfg: Config, settings: dict) -> str | None:
+def _generated_change(cfg: Config, settings: dict, prompt_sha256: str | None = None) -> str | None:
     """What of `gen-qa`'s recorded settings differs under `cfg`. The generator's Ollama digest is taken as recorded:
-    Ollama isn't asked here, `gen-qa` and `chunkeval status` compare it later."""
+    Ollama isn't asked here, `gen-qa` and `chunkeval status` compare it later. `prompt_sha256`: of a prompt that isn't
+    written yet, in place of the hash of the file `cfg` names."""
     from chunkeval.qa import generation
 
-    return _differing(settings, generation.provenance(cfg, settings["generator"]["digest"]))
+    current = generation.provenance(cfg, settings["generator"]["digest"])
+    if prompt_sha256:
+        current["prompt_sha256"] = prompt_sha256
+    return _differing(settings, current)
 
 
-def _kept_change(cfg: Config, settings: dict) -> str | None:
-    """What of `filter-qa`'s recorded settings differs under `cfg`, the critic's digest taken as recorded."""
+def _kept_change(cfg: Config, settings: dict, prompt_sha256: str | None = None) -> str | None:
+    """What of `filter-qa`'s recorded settings differs under `cfg`, the critic's digest taken as recorded.
+    `prompt_sha256` as for `_generated_change`, of the critic's prompt."""
     from chunkeval.qa import filtering
 
     digest = settings["critic"]["digest"]
     critic = filtering.critic_settings(cfg, None, ask=lambda *_: digest)
-    return _differing(settings, filtering.filter_settings(cfg, critic))
+    current = filtering.filter_settings(cfg, critic)
+    if prompt_sha256:
+        current["critic_prompt_sha256"] = prompt_sha256
+    return _differing(settings, current)
 
 
 def _compare(change: Callable[[Config, dict], str | None], cfg: Config, settings: Any,
@@ -172,14 +184,25 @@ def _kept_record(cfg: Config) -> dict:
 # The preview
 # --------------------------------------------------------------------------------------
 
-def preview(source_cfg: Config, new_cfg: Config) -> list[Part]:
+def preview(source_cfg: Config, new_cfg: Config, new_prompts: dict[str, str] | None = None) -> list[Part]:
     """What a save would copy, as far as the settings, the records and the file names tell: the parsed documents, the
-    generated and the kept questions, each with the collections it will be copied for, or why not. Reads the two records,
-    the prompts and the titles file (parsing.title_overrides) and lists the folders, but opens no PDF, parsed document
-    or .jsonl: a save checks each document and question."""
+    generated and the kept questions, each with the collections it will be copied for, or why not. Reads the two
+    records, the prompts and the titles file (parsing.title_overrides) and lists the folders, but opens no PDF, parsed
+    document or .jsonl: a save checks each document and question.
+
+    `new_prompts`: the texts of the new experiment's own prompt files (`setup.Plan.prompts`). The save writes them
+    first; here the files `new_cfg` names aren't there, so the records are compared with the texts' hashes."""
+    generated_change, kept_change = _generated_change, _kept_change
+    if new_prompts is not None:
+        new_cfg = new_cfg.model_copy(deep=True)         # the templates stand in, so that the records can be made
+        for name in subject.NAMES:
+            setattr(new_cfg.prompts, name, subject.TEMPLATES_DIR / f"{name}.md")
+        sha = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in new_prompts.items()}
+        generated_change = partial(_generated_change, prompt_sha256=sha["qa_generation"])
+        kept_change = partial(_kept_change, prompt_sha256=sha["qa_critic"])
     documents, found = _preview_documents(source_cfg, new_cfg)
-    generated, partial = _preview_generated(source_cfg, new_cfg, found)
-    kept = _preview_kept(source_cfg, new_cfg, generated[0], partial)
+    generated, partly = _preview_generated(source_cfg, new_cfg, found, generated_change)
+    kept = _preview_kept(source_cfg, new_cfg, generated[0], partly, kept_change)
     return [Part(label, tuple(name for name, _ in copied), tuple(refused.items()))
             for label, (copied, refused) in (("Parsed documents", documents), ("Generated questions", generated),
                                              ("Kept questions", kept))]
@@ -226,7 +249,8 @@ def _preview_documents(source_cfg: Config, new_cfg: Config) -> tuple[_Previewed,
     return (copied, refused), found
 
 
-def _preview_generated(source_cfg: Config, new_cfg: Config, found: _Found) -> tuple[_Previewed, set[str]]:
+def _preview_generated(source_cfg: Config, new_cfg: Config, found: _Found,
+                       change: Callable[[Config, dict], str | None]) -> tuple[_Previewed, set[str]]:
     """The generated questions, and the corpora of which only a part is copied."""
     from chunkeval.qa import generation
 
@@ -251,7 +275,7 @@ def _preview_generated(source_cfg: Config, new_cfg: Config, found: _Found) -> tu
         elif corpus not in recorded or not made:
             refused[corpus] = f"none recorded in {config.shown_path(paths['provenance'])}"
         else:
-            same, why = _compare(_generated_change, new_cfg, recorded[corpus], paths["provenance"])
+            same, why = _compare(change, new_cfg, recorded[corpus], paths["provenance"])
             pdfs, parsed = found[corpus]
             limit = new_cfg.qa.docs_per_corpus
             if not same:
@@ -283,8 +307,8 @@ def _asked(cfg: Config, corpus: str, parsed: list[str]) -> set[str]:
     return set(names)
 
 
-def _preview_kept(source_cfg: Config, new_cfg: Config, generated: list[tuple[str, str]],
-                  partial: set[str]) -> _Previewed:
+def _preview_kept(source_cfg: Config, new_cfg: Config, generated: list[tuple[str, str]], partly: set[str],
+                  change: Callable[[Config, dict], str | None]) -> _Previewed:
     from chunkeval.qa import filtering
 
     paths = filtering.filter_paths(source_cfg)
@@ -306,10 +330,10 @@ def _preview_kept(source_cfg: Config, new_cfg: Config, generated: list[tuple[str
         elif corpus not in recorded:
             refused[corpus] = f"nothing recorded how they were filtered ({config.shown_path(paths['provenance'])})"
         else:
-            same, why = _compare(_kept_change, new_cfg, recorded[corpus], paths["provenance"])
+            same, why = _compare(change, new_cfg, recorded[corpus], paths["provenance"])
             if not same:
                 refused[corpus] = why
-            elif corpus in partial:         # they have to be the questions of exactly the generated ones
+            elif corpus in partly:         # they have to be the questions of exactly the generated ones
                 refused[corpus] = "only a part of its generated questions is copied"
             else:
                 copied.append((corpus, corpus))
