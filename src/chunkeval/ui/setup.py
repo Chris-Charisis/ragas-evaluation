@@ -13,7 +13,8 @@ The data folder. A new experiment whose changes decide what is in the data folde
 starts from, unless the user asks for one of its own.
 
 Reads:  configs/*.yaml, the folders of the documents (their PDFs are counted)
-Writes: configs/<name>.yaml (`save`), never over an existing file
+Writes: configs/<name>.yaml (`save`), never over an existing file, and, when asked to copy into it, the new
+        experiment's data folder (ui/reuse.py)
 Used by: ui/setup_page.py
 """
 from __future__ import annotations
@@ -26,7 +27,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, Callable, get_args
 
 import yaml
 from pydantic import ValidationError
@@ -35,6 +36,9 @@ from chunkeval.core import config
 from chunkeval.core.schema import REPO_ROOT, Config, QuestionType
 from chunkeval.corpus import parsing
 from chunkeval.ui import runner
+
+if TYPE_CHECKING:
+    from chunkeval.ui.reuse import Copied            # reuse imports this module
 
 BASE_NAME = "default.yaml"                  # every saved file extends it
 STAND_IN = "new_experiment"                 # the name the settings are checked with while there is no usable one
@@ -612,13 +616,24 @@ def name_problem(configs_dir: Path, source: Source, name: str, own_data: bool, d
 
 
 def save(configs_dir: Path, source: Source, values: dict[str, Any], name: str, own_data: bool = False,
-         data_root: Path | None = None, extra: Path | None = None) -> Path:
+         data_root: Path | None = None, extra: Path | None = None,
+         on_copy: Callable[[Copied], None] | None = None) -> Path:
     """Write `configs_dir/<name>.yaml` from the form and return it. Raises Refused when the settings or the name don't
     pass, and runner.ExperimentError when the file can't be made; nothing is written then. Never over an existing
-    file."""
+    file.
+
+    `on_copy`: when the new experiment gets a data folder of its own, copy into it what is still valid in the source's
+    (`reuse`), and call `on_copy` with what was copied once the experiment is saved."""
     planned = plan(source, values, name, own_data)
     wrong_name = name_problem(configs_dir, source, name, planned.own_data, data_root, planned.cfg, extra)
     problems = [*planned.problems, *([wrong_name] if wrong_name else [])]
     if problems:
         raise Refused(problems)
-    return runner.write_experiment(configs_dir / f"{name}.yaml", planned.text)
+    target = configs_dir / f"{name}.yaml"
+    if not (planned.own_data and on_copy):
+        return runner.write_experiment(target, planned.text)
+
+    from chunkeval.ui import reuse
+
+    on_copy(reuse.save_with_copy(target, planned.text, name, planned.cfg, source.cfg, data_root))
+    return target

@@ -18,6 +18,7 @@ from chunkeval.core import config
 from chunkeval.core.schema import REPO_ROOT
 from chunkeval.ui import results, runner, setup
 from conftest import DEFAULT_CONFIG
+from test_ui_reuse import Source
 
 
 @pytest.fixture(autouse=True)
@@ -796,3 +797,50 @@ def test_saving_checks_the_config_of_chunkeval_ui_wherever_it_is(configs, name, 
     assert files(configs) == before
     assert why.split(" ", 1)[1] in setup.name_problem(configs.configs_dir, source(configs), name, own,
                                                       configs.tmp_path / "data_root", extra=mine)
+
+
+# --------------------------------------------------------------------------------------
+# Copying into the new data folder (ui/reuse.py, tests/test_ui_reuse.py)
+# --------------------------------------------------------------------------------------
+
+def test_saving_copies_only_when_asked(ui_configs, tmp_path):
+    """`on_copy` is what asks: a caller without it gets the config and no folder, as before."""
+    made = Source(ui_configs, tmp_path)
+    loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
+    args = (ui_configs.configs_dir, loaded, {"target_tokens": 300})
+    path = setup.save(*args, "not-asked", False, made.root)
+    assert path == ui_configs.configs_dir / "not-asked.yaml" and path.exists() and not made.root.exists()
+    got: list = []
+    path = setup.save(*args, "asked", False, made.root, on_copy=got.append)
+    assert path == ui_configs.configs_dir / "asked.yaml" and path.exists()
+    (copied,) = got
+    assert copied.folder == made.root / "asked" and (copied.folder / "qa" / "filtered.jsonl").exists()
+    assert path.read_text(encoding="utf-8") == setup.plan(loaded, args[2], "asked").text      # the file as previewed
+
+
+def test_a_refused_save_copies_nothing(ui_configs, tmp_path):
+    made = Source(ui_configs, tmp_path)
+    loaded = setup.load_source(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml")
+    got: list = []
+    with pytest.raises(setup.Refused, match="below the target"):
+        setup.save(ui_configs.configs_dir, loaded, {"max_tokens": 1}, "new-exp", False, made.root, on_copy=got.append)
+    assert got == [] and not made.root.exists()
+
+
+def test_the_copy_logic_loads_no_heavy_module(ui_configs, tmp_path):
+    """The UI process copies and previews: no torch (a CUDA context takes GPU memory), no weaviate, no ragas."""
+    Source(ui_configs, tmp_path)
+    code = ("import sys\nfrom pathlib import Path\n"
+            "from chunkeval.ui import reuse, setup\n"
+            "configs, root = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "source = setup.load_source(configs, configs / 'default.yaml')\n"
+            "planned = setup.plan(source, {}, 'new-exp', True)\n"
+            "reuse.preview(source.cfg, planned.cfg)\n"
+            "got = []\n"
+            "setup.save(configs, source, {}, 'new-exp', True, root, on_copy=got.append)\n"
+            "assert got[0].collections[0].kept and len(got[0].also) == 2, got\n"
+            "heavy = [m for m in ('streamlit', 'torch', 'weaviate', 'ragas', 'matplotlib', 'scipy') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n")
+    subprocess.run([sys.executable, "-c", code, str(ui_configs.configs_dir), str(tmp_path / "data_root")], check=True,
+                   cwd=REPO_ROOT)

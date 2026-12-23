@@ -1,6 +1,6 @@
 # Plan: a local UI for the pipeline
 
-**Status:** agreed on 2026-12-10. Built so far: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)), 2.2 (the paid evaluation, [ui.md](ui.md#evaluating-eval)), 2.3 (the system check, [ui.md](ui.md#system-check)), 2.4 (the Results screen, [ui.md](ui.md#the-results-screen)), 3.1 (the Setup screen, [ui.md](ui.md#the-setup-screen)).
+**Status:** agreed on 2026-12-10. Built so far: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)), 2.2 (the paid evaluation, [ui.md](ui.md#evaluating-eval)), 2.3 (the system check, [ui.md](ui.md#system-check)), 2.4 (the Results screen, [ui.md](ui.md#the-results-screen)), 3.1 (the Setup screen, [ui.md](ui.md#the-setup-screen)), 3.2 (a data folder of its own, with what is still valid copied into it, [ui.md](ui.md#what-a-new-data-folder-takes-over)).
 
 Running the pipeline today means knowing 11 commands, their order, the YAML config, and the folder each result lands in. The UI is a web page on this computer for setting up an experiment, running its stages and reading its results.
 

@@ -8,6 +8,7 @@ launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a
 """
 import json
 import os
+import re
 import signal
 from pathlib import Path
 from contextlib import contextmanager
@@ -20,7 +21,10 @@ from streamlit.testing.v1 import AppTest
 from chunkeval import cli
 from chunkeval.core import config, progress
 from chunkeval.core.lock import stage_lock
-from chunkeval.ui import run_page, runner, system_panel
+from chunkeval.ui import reuse, run_page, runner, saving, system_panel
+from test_ui_reuse import Source
+from test_ui_setup_page import (app, auto_reruns, copy_said, go_to, polls, quick_saves,  # noqa: F401
+                                sidebar_says, slow_copy, tick)
 from test_ui_system import make_world, net, procs, world  # noqa: F401  (fixtures: the system check's outside world)
 
 
@@ -930,7 +934,8 @@ def test_a_refused_stage_shows_the_guards_text_and_both_choices(services, ui_con
     assert "accept:default.yaml:parse" in [b.key for b in at.button]
     assert [b.label for b in at.button if b.label == "Start a new experiment"]
     assert at.text_input(key="name:default.yaml:parse")
-    assert any("A new data folder starts empty, so every stage runs again from parse." in c.value for c in at.caption)
+    assert any("A new data folder starts empty, so every stage runs again from parse, unless what is still valid is "
+               "copied into it." in c.value for c in at.caption)
 
 
 def test_accept_runs_the_refused_launch_again_with_accept_config(services, fakes, ui_configs):
@@ -985,7 +990,7 @@ def submit(at, stage, name, own=None):
     at.text_input(key=f"name:default.yaml:{stage}").set_value(name)
     if own is not None:
         at.checkbox(key=f"own:default.yaml:{stage}").set_value(own)
-    at.button(key="FormSubmitter:new:default.yaml:" + stage + "-Start a new experiment").click().run()
+    at.button(key="save:default.yaml:" + stage).click().run()
 
 
 def test_a_new_experiment_is_written_and_selected(services, ui_configs):
@@ -1019,7 +1024,7 @@ def test_a_new_experiment_that_is_refused_says_why_and_writes_nothing(services, 
     before = sorted(p.name for p in ui_configs.configs_dir.iterdir())
     at = open_page(services)
     submit(at, "parse", name)
-    assert any(message in e.value for e in at.error)
+    assert any(message in plain(e.value) for e in at.error)
     assert sorted(p.name for p in ui_configs.configs_dir.iterdir()) == before
     assert at.selectbox(key="experiment").value == "default.yaml"
 
@@ -1034,6 +1039,182 @@ def test_a_new_experiment_is_refused_for_an_existing_run_folder_or_data_folder(s
     submit(at, "parse", "has-data")
     assert any("data folder" in e.value for e in at.error)
     assert sorted(p.name for p in ui_configs.configs_dir.iterdir()) == ["default.yaml"]
+
+
+@pytest.fixture
+def study_data(services, ui_configs, tmp_path) -> Source:
+    """default.yaml with PDFs and, in its data folder, parsed documents and questions to copy, and a refused parse."""
+    made = Source(ui_configs, tmp_path)
+    refuse(made.cfg)
+    return made
+
+
+def test_the_new_experiment_form_copies_by_default_and_says_what_on_the_new_experiment(services, study_data, fakes):
+    at = open_page(services)
+    box = at.checkbox(key="copy:default.yaml:parse")
+    assert box.label == reuse.LABEL and box.value and "Counts only with a data folder of its own" in box.help
+    submit(at, "parse", "apart")
+    assert not at.exception, at.exception
+    assert at.selectbox(key="experiment").value == "apart.yaml"
+    (success,) = at.success
+    assert success.value.startswith("Wrote `") and "apart.yaml`." in success.value
+    (said,) = copy_said(at)
+    assert "\n- papers: 2 of 2 documents, 4 generated and 2 kept questions" in said
+    assert not any("apart" in w.value or "Copied" in w.value for w in at.warning)           # not a warning
+    assert (study_data.root / "apart" / "qa" / "filtered.jsonl").exists()
+    at.run()
+    assert copy_said(at) == [said]                                             # the 2 s refresh keeps it
+    at.selectbox(key="experiment").set_value("default.yaml")
+    at.run()
+    assert not at.success and copy_said(at) == []
+    at.selectbox(key="experiment").set_value("apart.yaml")
+    at.run()
+    assert not at.success and copy_said(at) == []                              # it doesn't come back
+
+
+def test_the_message_of_a_new_experiment_goes_when_a_stage_is_started(services, study_data, fakes):
+    at = open_page(services)
+    submit(at, "parse", "apart")
+    assert copy_said(at)
+    at.button(key="run:apart.yaml:parse").click().run()
+    assert [s["stage"] for s in fakes.started] == ["parse"]
+    at.run()
+    assert not at.success and copy_said(at) == []
+
+
+@pytest.mark.parametrize("own, copy", [(True, False), (False, True)])
+def test_the_new_experiment_form_copies_nothing_without_the_tick_or_a_folder(services, study_data, own, copy):
+    at = open_page(services)
+    at.checkbox(key="copy:default.yaml:parse").set_value(copy)
+    submit(at, "parse", "apart", own=own)
+    assert at.selectbox(key="experiment").value == "apart.yaml" and not study_data.root.exists()
+    assert not at.success and copy_said(at) == []
+
+
+def test_the_new_experiment_form_is_refused_while_a_stage_writes_the_source(services, study_data):
+    at = open_page(services)
+    with stage_lock(study_data.cfg, "parse"):
+        submit(at, "parse", "apart")
+    assert any("stage parse of run exp-a is running" in e.value for e in at.error)
+    assert sorted(p.name for p in services.configs_dir.iterdir()) == ["default.yaml"]
+    assert at.selectbox(key="experiment").value == "default.yaml" and not study_data.root.exists()
+
+
+@pytest.mark.parametrize("error", [None, OSError("No space left on device")])
+def test_a_click_elsewhere_while_the_form_copies_shows_the_running_save_and_then_how_it_ended(
+        services, study_data, app, slow_copy, error):
+    copy = slow_copy(error)
+    submit(app, "parse", "apart")                                   # app.py starts on the Run screen
+    at = go_to(app, "Setup")                                        # while the save is still running
+    head, said = sidebar_says(at)
+    assert head == "Saving" and "apart: copying what is still valid" in said
+    (poll,) = polls(at)
+    copy.end()
+    tick(at, poll)                                                  # no click
+    head, said = sidebar_says(at)
+    assert polls(at) == []
+    if error is None:
+        assert head == "Saved" and "apart.yaml" in said and "It is selected now." in said
+        assert at.selectbox(key="experiment").value == "apart.yaml"
+        go_to(at, "Run")
+        assert at.success[0].value.endswith("apart.yaml`.") and copy_said(at)
+    else:
+        assert head == "Not saved" and "No space left on device" in said
+        assert at.selectbox(key="experiment").value == "default.yaml"
+        assert sorted(p.name for p in services.configs_dir.iterdir()) == ["default.yaml"]
+        go_to(at, "Run")
+        assert any("No space left on device" in e.value for e in at.error)
+
+
+def plain(value: str) -> str:
+    """A text of the page without Markdown's escapes."""
+    return re.sub(r"\\(.)", r"\1", value)
+
+
+def refused_save(at) -> list[str]:
+    return [e.value for e in at.error if "so nothing was saved" in e.value or "is running, and it writes" in e.value]
+
+
+def test_why_the_form_didnt_save_stays_until_something_else_is_asked(services, study_data, ui_configs, fakes):
+    ui_configs.write("other", run_id="exp-b")
+    at = open_page(services)
+    with stage_lock(study_data.cfg, "parse"):
+        submit(at, "parse", "apart")
+    (why,) = refused_save(at)
+    assert "stage parse of run exp-a is running" in why
+    (live,) = [f for f, every in auto_reruns(at).items() if every == run_page.REFRESH_SECONDS]
+    for _ in range(2):
+        tick(at, live)                                              # the refresh, which redraws the live part
+        assert refused_save(at) == [why]
+    at.run()
+    assert refused_save(at) == [why]
+
+    at.selectbox(key="experiment").set_value("other.yaml")          # another experiment is shown
+    at.run()
+    assert refused_save(at) == []
+    at.selectbox(key="experiment").set_value("default.yaml")
+    at.run()
+    assert refused_save(at) == []
+
+    with stage_lock(study_data.cfg, "parse"):
+        submit(at, "parse", "apart")
+    assert refused_save(at) == [why]
+    at.run()                                                        # the stage is over: its Run button is back
+    assert refused_save(at) == [why]
+    at.button(key="run:default.yaml:parse").click().run()           # a stage is started
+    assert [s["stage"] for s in fakes.started] == ["parse"]
+    at.run()
+    assert refused_save(at) == []
+
+    with stage_lock(study_data.cfg, "parse"):
+        submit(at, "parse", "apart")
+    assert refused_save(at) == [why]
+    submit(at, "parse", "apart")                                    # submitted again, and now it can be saved
+    assert refused_save(at) == [] and at.selectbox(key="experiment").value == "apart.yaml"
+
+
+def in_order(node):
+    """Every element of the page, top to bottom."""
+    for child in getattr(node, "children", {}).values():
+        yield child
+        yield from in_order(child)
+
+
+@pytest.mark.parametrize("stage", ["parse", "chunk"])
+def test_why_a_form_didnt_save_is_under_that_form_only(services, ui_configs, stage):
+    cfg = ui_configs.load()
+    refuse(cfg, "parse")
+    refuse(cfg, "chunk", pid=4243)
+    at = open_page(services)
+    submit(at, stage, "bad name")
+    elements = list(in_order(at._tree))
+    (why,) = [i for i, e in enumerate(elements) if e.type == "error" and "'bad name' isn't allowed" in e.value]
+    names = {e.key.rsplit(":", 1)[1]: i for i, e in enumerate(elements)
+             if e.type == "text_input" and e.key.startswith("name:")}
+    assert names["parse"] < names["chunk"]
+    assert (names["parse"] < why < names["chunk"]) if stage == "parse" else (names["chunk"] < why)
+
+
+def test_why_a_form_didnt_save_reads_no_markdown(services, ui_configs):
+    refuse(ui_configs.load())
+    at = open_page(services)
+    submit(at, "parse", "a_b*c")
+    assert any("the name 'a\\_b\\*c' isn't allowed" in e.value for e in at.error)
+
+
+def test_a_submit_drops_the_last_saves_message_before_it_is_drawn(services, study_data, slow_copy):
+    at = open_page(services)
+    submit(at, "parse", "apart")
+    assert at.success and copy_said(at)
+    refuse(config.load_config(services.configs_dir / "apart.yaml"))
+    at.run()
+    assert at.success                                               # still there, above the new experiment's form
+    copy = slow_copy()                                              # the next save's copy is still running
+    at.text_input(key="name:apart.yaml:parse").set_value("second")
+    at.button(key="save:apart.yaml:parse").click().run()
+    assert not at.exception, at.exception
+    assert not at.success and copy_said(at) == []
+    copy.end()
 
 
 # --------------------------------------------------------------------------------------
@@ -1354,5 +1535,5 @@ def test_a_new_experiment_cant_take_the_name_of_the_config_of_chunkeval_ui(servi
     at.selectbox(key="experiment").set_value("default.yaml").run()
     submit(at, "parse", "thesis-run")
     assert not at.exception, at.exception
-    assert any("mine.yaml has the run_id thesis-run already" in e.value for e in at.error)
+    assert any("mine.yaml has the run_id thesis-run already" in plain(e.value) for e in at.error)
     assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"]

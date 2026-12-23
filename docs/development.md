@@ -11,6 +11,8 @@ src/chunkeval/
 ├── ui/                 `chunkeval ui`: the local web UI ([docs/ui.md](ui.md)); needs the `ui` dependency group
 │   ├── app.py          the Streamlit entry: page config, `st.navigation` and the sidebar's system panel
 │   ├── setup.py        the Setup screen's fields, what they make of a config, the data folder rule and the save; never imports streamlit
+│   ├── reuse.py        what a new data folder takes over from the experiment it is made from, its preview, and the all-or-nothing save; never imports streamlit
+│   ├── saving.py       a save of both screens in a thread of its own: the buttons off meanwhile, its sidebar lines and outcome
 │   ├── setup_page.py   the Setup screen: draws only
 │   ├── run_page.py     the Run screen: draws only
 │   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
@@ -280,7 +282,7 @@ A data dir other than `data/` without `{namespace}` in the template is refused w
   paths: {data_dir: "data/size512"}
   chunking: {target_tokens: 512, max_tokens: 1024}
   ```
-  Copy in what doesn't change: `cp -a data/parsed data/size512/` skips Docling, and `cp -a data/qa data/size512/` keeps the same questions. The vectors and collections are its own. A copy carries the records of its source, and the finished study's folders have none, so `parse` or `filter-qa` run on a copy of them asks once for `--accept-config`; `chunk` and `embed` start from nothing in the new folder.
+  Copy in what doesn't change: `cp -a data/parsed data/size512/` skips Docling, and `cp -a data/qa data/size512/` keeps the same questions. The vectors and collections are its own. A copy carries the records of its source, and the finished study's folders have none, so `parse` or `filter-qa` run on a copy of them asks once for `--accept-config`; `chunk` and `embed` start from nothing in the new folder. The UI does this copy itself when it makes an experiment with a data folder of its own, document by document and collection by collection: only what its file or record says the new config would make, and not while `parse`, `gen-qa`, `filter-qa` or `remove-corpus` runs ([what a new data folder takes over](ui.md#what-a-new-data-folder-takes-over)).
 - **A new chunking method** needs code: a `chunking.base.Chunker` subclass, its key in `schema.Chunking.methods` and in `chunking.CHUNKERS`, its arguments in `build_chunker`, and its report name in `analysis/inputs.py`. Then add it to `chunking.methods`. That is a setting under `chunking`, so `chunk` refuses until `--accept-config` ([the guard on the data folder](#the-guard-on-the-data-folder); under the same `run_id` the run's guard objects too, and the one flag clears both). The existing variants come out unchanged, so `embed` and `index` skip them and `eval` pays only for the new setup's rows.
 
 **2. A new corpus on its own.** Give it its own data dir, so nothing of `papers` and `reports` is read or written:

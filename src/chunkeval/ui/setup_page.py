@@ -1,13 +1,14 @@
 """The Setup screen: a form that starts from the selected experiment's settings and saves the changes as a new config,
 `configs/<name>.yaml` (docs/ui.md). It only draws; what the fields make of the settings, what is checked and what is
-written is in `setup.py`, which has no Streamlit in it. It starts nothing and takes no lock.
+written is in `setup.py`, and what a new data folder takes over in `reuse.py`, which have no Streamlit in them. It
+starts nothing and takes no lock. A save runs on its own (`saving.py`), and Save is off until it has ended.
 
 The form is a fragment, not an `st.form`: fields depend on each other and the review below follows every change. Its
 widget keys carry what the form was made from (the experiment, a digest of its settings, a count of saves), so it
 starts fresh after a save, on another experiment or when the file changed; the values are kept for the session, so a
 half-filled form survives a visit to another screen.
 
-Reads:  everything `setup` reads
+Reads:  everything `setup` and `reuse.preview` read
 Writes: through `setup.save` only
 Used by: ui/app.py
 """
@@ -20,15 +21,11 @@ from typing import Any, Callable
 import streamlit as st
 
 from chunkeval.core import config
-from chunkeval.ui import run_page, runner, selector, setup
+from chunkeval.ui import reuse, run_page, runner, saving, selector, setup
 
 PREFIX = "setup:"               # every widget key of the form starts with it
-COUNTER = "setup_saves"         # how often the form was saved in this session
-SAVED = "setup_saved"           # (experiment key, file) of the config just saved
 DRAWN = "setup_drawn"           # (experiment key, digest of its settings) the form was last drawn for
-# Characters Markdown reads as more than themselves.
-_MARKDOWN = re.compile(r"([\\`*_{}\[\]<>#|~$])")
-_NAMED = re.compile(r":(?=[A-Za-z0-9_+\-]+[:\[{])")          # `:smile:` and `:name[…]`, which no backslash stops
+_md = saving.md
 
 
 def page() -> None:
@@ -49,12 +46,6 @@ def render(svc: runner.Services) -> None:
         st.code(experiment.error, language=None, wrap_lines=True)
         return
     _form(svc, experiment)
-
-
-def _md(text: object) -> str:
-    """Text the project didn't write, to show as it is where Markdown is read: on one line, its special characters
-    escaped."""
-    return _NAMED.sub(":\u200b", _MARKDOWN.sub(r"\\\1", " ".join(str(text).split())))
 
 
 def _code(text: object) -> str:
@@ -180,7 +171,8 @@ def _chunking(f: _Fields) -> None:
         st.session_state[shown] = setup.keep_baseline(st.session_state.get(chosen), f.start["baseline"], options)
 
         def remember() -> None:
-            st.session_state[chosen] = st.session_state[shown]
+            if shown in st.session_state:       # else an old form's, sent after `_fresh` had dropped its keys
+                st.session_state[chosen] = st.session_state[shown]
 
         f.values["baseline"] = st.selectbox("Setup everything is compared with", options, key=shown,
                                             format_func=setup.setup_label, persist_state="session",
@@ -206,8 +198,9 @@ def _models(f: _Fields, configs: list) -> None:
     st.session_state[shown] = [m for m in st.session_state.get(chosen, f.start["secondary"]) if m in others]
 
     def remember() -> None:
-        hidden = [m for m in st.session_state.get(chosen, f.start["secondary"]) if m == primary]
-        st.session_state[chosen] = [*st.session_state[shown], *hidden]
+        if shown in st.session_state:           # else an old form's, sent after `_fresh` had dropped its keys
+            hidden = [m for m in st.session_state.get(chosen, f.start["secondary"]) if m == primary]
+            st.session_state[chosen] = [*st.session_state[shown], *hidden]
 
     f.values["secondary"] = st.multiselect("Embedders to compare with", others, key=shown, format_func=embedder,
                                            wrap=True, persist_state="session", on_change=remember,
@@ -340,7 +333,7 @@ def _budget(f: _Fields) -> None:
 
 def _fresh(experiment: runner.Experiment, source: setup.Source) -> str:
     """The prefix of this form's widget keys. The values of any other form are dropped."""
-    prefix = f"{PREFIX}{experiment.key}:{source.digest}:{st.session_state.get(COUNTER, 0)}:"
+    prefix = f"{PREFIX}{experiment.key}:{source.digest}:{st.session_state.get(saving.SAVES, 0)}:"
     for key in [k for k in st.session_state if str(k).startswith(PREFIX) and not str(k).startswith(prefix)]:
         del st.session_state[key]
     drawn = st.session_state.get(DRAWN)
@@ -393,21 +386,53 @@ def _locked(planned: setup.Plan) -> str:
                    for reason, stages in reasons.items())
 
 
-def _data_folder(source: setup.Source, planned: setup.Plan, name: str) -> None:
+def _preview(source: setup.Source, cfg) -> None:
+    """What saving would copy, part by part. An error costs one line."""
+    try:
+        lines = []
+        for part in reuse.preview(source.cfg, cfg):
+            reasons: dict[str, list[str]] = {}
+            for corpus, why in part.not_copied:
+                reasons.setdefault(why, []).append(corpus)
+            refused = [f"{_md(', '.join(corpora))}: {_md(why)}." for why, corpora in reasons.items()]
+            if part.copied:
+                said = [f"copied for {_md(', '.join(part.copied))}."] + [f"Not for {each}" for each in refused]
+            elif len(reasons) == 1:             # said once: it is every collection
+                said = [f"not copied: {_md(next(iter(reasons)))}."]
+            else:
+                said = ["not copied.", *refused]
+            lines.append(f"- **{part.label}:** {' '.join(said)}")
+        st.markdown("\n".join(lines))
+        st.caption("Each document is checked when saving, and questions are copied only when they fit what is copied.")
+    except Exception as e:
+        st.text(f"What can be copied can't be shown: {type(e).__name__}: {e}")
+
+
+def _data_folder(f: _Fields, planned: setup.Plan, name: str) -> bool:
+    """Where the new experiment's data goes and, for a folder of its own, what is copied into it. Returns whether to
+    copy."""
+    source = f.source
     own = f"data/{name if runner.name_allowed(name) else setup.NAME_PLACEHOLDER}"
-    if planned.builds:
-        st.info(f"The new experiment gets a data folder of its own, {_code(own)}, because these settings decide what "
-                f"is in the data folder: {_md('; '.join(setup.setting_names(planned.builds)))}. "
-                f"{run_page.NEW_DATA_NOTE}")
-    elif planned.own_data:
-        st.info(f"The new experiment gets a data folder of its own, {_code(own)}. {run_page.NEW_DATA_NOTE}")
-    elif planned.cfg is None:
+    if planned.own_data:
+        text = f"The new experiment gets a data folder of its own, {_code(own)}"
+        text += (f", because these settings decide what is in the data folder: "
+                 f"{_md('; '.join(setup.setting_names(planned.builds)))}." if planned.builds else ".")
+        note = st.empty()
+        copy = st.checkbox(reuse.LABEL, value=True, key=f.key("copy"), persist_state="session",
+                           help=f"Parsed documents and questions of {_code(source.name)}'s data folder, as far as the "
+                                "new settings would make the same.")
+        note.info(text if copy else f"{text} {run_page.NEW_DATA_NOTE}")
+        if copy and planned.cfg is not None:
+            _preview(source, planned.cfg)
+        return copy
+    if planned.cfg is None:
         st.info("Which data folder it gets is decided once the problems below are fixed.")
     else:
         folder = planned.cfg.paths.data_dir
         missing = "" if folder.is_dir() else " That folder doesn't exist on this computer."
         st.info(f"It keeps the data folder of {_code(source.name)}: {_code(config.shown_path(folder))}."
                 f"{missing}{_locked(planned)}")
+    return False
 
 
 def _changes(source: setup.Source, planned: setup.Plan) -> None:
@@ -437,43 +462,46 @@ def _save(svc: runner.Services, experiment: runner.Experiment, f: _Fields) -> No
         st.markdown("**Data folder**")
         if setup.plan(source, f.values).builds == []:          # nothing forces one: the user's choice
             own = st.checkbox("A data folder of its own", key=f.key("own_data"), persist_state="session",
-                              help=run_page.NEW_DATA_NOTE)
+                              help=run_page.OWN_FOLDER_NOTE)
     planned = setup.plan(source, f.values, name, own)
     with folder:
-        _data_folder(source, planned, name)
+        copy = _data_folder(f, planned, name)
 
     with review:
         _changes(source, planned)
         with st.expander("The file that would be saved"):
             st.code(planned.text, language="yaml", wrap_lines=True)
 
-    saved = st.session_state.get(SAVED)
-    if saved and saved[0] == experiment.key:
-        st.success(f"Wrote {_code(saved[1])}. The Run screen starts its stages.")
+    said = saving.said("setup", experiment.key)
+    if said and said["made"]:
+        st.success(f"Wrote {_code(said['made']['file'])}. The Run screen starts its stages.")
+        saving.draw_copied(said["made"]["copied"])
     errors = st.container()
-    clicked = st.button("Save as a new experiment", key=f.key("save"), type="primary")
+    waiting = saving.waiting(name, f.key("save"))
+    # `on_click`: what was said of the last save is gone before this run draws it
+    clicked = st.button("Save as a new experiment", key=f.key("save"), type="primary", on_click=saving.forget,
+                        args=("setup",), disabled=waiting is not None)
+    if waiting:
+        st.caption(waiting)
     problems = list(planned.problems)
-    if name or clicked:
+    if not waiting and (name or clicked):       # during a save its own name may exist already
         wrong = setup.name_problem(svc.configs_dir, source, name, planned.own_data, svc.data_root, planned.cfg,
                                    svc.default_config)
         if wrong:
             problems.append(wrong)
     if clicked and not problems:
-        try:
-            made = setup.save(svc.configs_dir, source, f.values, name, own, svc.data_root, svc.default_config)
-        except setup.Refused as e:
-            problems = e.problems
-        except (runner.ExperimentError, OSError) as e:
-            problems = [str(e)]
-        else:
-            key = runner.experiment_key(made, svc.configs_dir)
-            st.session_state[COUNTER] = st.session_state.get(COUNTER, 0) + 1
-            st.session_state[SAVED] = (key, config.shown_path(made))
-            st.session_state["switch_to"] = key
-            st.session_state["notice"] = None
-            st.rerun(scope="app")
+        copied: list[reuse.Copied] = []
+
+        def work() -> dict[str, Any]:
+            path = setup.save(svc.configs_dir, source, f.values, name, own, svc.data_root, svc.default_config,
+                              on_copy=copied.append if copy else None)
+            return {"key": runner.experiment_key(path, svc.configs_dir), "file": config.shown_path(path),
+                    "copied": copied[0] if copied else None}
+
+        saving.save("setup", name, experiment.key, work, copy)
+    failed = said["why"] if said and said["why"] else []
     with errors:
-        for problem in problems:
+        for problem in dict.fromkeys([*problems, *failed]):
             st.error(_md(problem))
 
 

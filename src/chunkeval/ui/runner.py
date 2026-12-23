@@ -44,7 +44,7 @@ Reads:  configs/*.yaml, runs/<run_id>/stages/<stage>.json (core/progress.py) and
         `status.collect` loads torch), and, for a config on the finished study's vector cache, its questions
         (qa/filtered.jsonl) and the records of the study's cached question vectors
 Writes: runs/<run_id>/ui/<stage>.console.log and <stage>.json (not for a read-only run), configs/<name>.yaml (a new
-        experiment, never over an existing file)
+        experiment, never over an existing file) and, when asked to copy into it, its data folder (ui/reuse.py)
 Used by: ui/run_page.py, ui/setup.py, ui/setup_page.py
 """
 from __future__ import annotations
@@ -62,13 +62,18 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+import yaml
 
 from chunkeval import cli, status
 from chunkeval.core import config, lock, progress
 from chunkeval.core.schema import REPO_ROOT, Config, template_fields, workspace_namespace
 from chunkeval.core.store import write_json
 from chunkeval.corpus import embedding
+
+if TYPE_CHECKING:
+    from chunkeval.ui.reuse import Copied            # reuse imports this module
 
 # Runs the UI only reads: the finished study. No button of the Run screen starts, stops or changes anything for
 # them, and nothing is written under their folder (not even ui/). Decided by the user, 2026-12-19: `--accept-config`
@@ -407,11 +412,15 @@ def write_experiment(target: Path, text: str) -> Path:
 
 
 def new_experiment(configs_dir: Path, base: Path, base_cfg: Config, name: str, own_data: bool,
-                   data_root: Path | None = None, extra: Path | None = None) -> Path:
+                   data_root: Path | None = None, extra: Path | None = None,
+                   on_copy: Callable[[Copied], None] | None = None) -> Path:
     """Write `configs_dir/<name>.yaml`: it extends `base`, has the run_id `name` and, with `own_data`, the data folder
     `data/<name>`, with its own vectors and collections. Returns its path. Refused as `check_new_name` says; written as
     `write_experiment` does. `data_root` is where `data/<name>` is looked for (tests); `extra` is the `--config` of
-    `chunkeval ui`."""
+    `chunkeval ui`.
+
+    `on_copy`: with `own_data`, copy into the new data folder what is still valid in the base's (`reuse`), and call it
+    with what was copied once the experiment is saved."""
     target = check_new_name(configs_dir, base_cfg, name, own_data, data_root, base, extra)
     extends = os.path.relpath(base, configs_dir)        # the file name, for a config in configs/
     text = f"# Made by the UI from {extends}.\nextends: {extends}\nrun_id: \"{name}\"\n"
@@ -422,7 +431,18 @@ def new_experiment(configs_dir: Path, base: Path, base_cfg: Config, name: str, o
             text += "embedding:\n  cache_dir: null\n"
         if base_cfg.weaviate.namespace is not None:
             text += "weaviate:\n  namespace: null\n"
-    return write_experiment(target, text)
+    if not (own_data and on_copy):
+        return write_experiment(target, text)
+
+    from chunkeval.ui import reuse
+
+    try:                        # what `target` will load: the copy is made before the file is
+        overrides = {key: value for key, value in yaml.safe_load(text).items() if key != "extends"}
+        cfg = Config.model_validate(config.merge_config(config.read_config(base.resolve()), overrides))
+    except Exception as e:
+        raise ExperimentError(f"the new config doesn't pass the checks, so nothing was saved: {e}") from e
+    on_copy(reuse.save_with_copy(target, text, name, cfg, base_cfg, data_root))
+    return target
 
 
 # --------------------------------------------------------------------------------------

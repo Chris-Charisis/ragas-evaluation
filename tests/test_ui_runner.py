@@ -29,8 +29,9 @@ from chunkeval.core.store import write_jsonl
 from chunkeval.corpus.embedding import load_specs
 from chunkeval.evaluation import retrieval
 from chunkeval.qa.generation import EvidenceSpan, QAPair
-from chunkeval.ui import runner
+from chunkeval.ui import reuse, runner
 from chunkeval.ui.runner import Registry
+from test_ui_reuse import Source
 
 # What a stage does in these tests. `chunk` holds the lock until it gets Ctrl+C, `embed` runs without the lock
 # and never ends by itself, the others print and end.
@@ -1096,6 +1097,55 @@ def test_a_new_experiment_without_its_own_data_folder_keeps_the_bases(ui_configs
     path = make(ui_configs, "hybrid", False, tmp_path, base="smoke")
     assert yaml.safe_load(path.read_text(encoding="utf-8")) == {"extends": "smoke.yaml", "run_id": "hybrid"}
     assert config.load_config(path).paths.data_dir == ui_configs.load("smoke").paths.data_dir
+
+
+def copy_new(ui_configs, made, name="apart", own_data=True, **kwargs):
+    got: list = []
+    base = ui_configs.configs_dir / "default.yaml"
+    path = runner.new_experiment(ui_configs.configs_dir, base, ui_configs.load(), name, own_data, made.root,
+                                 on_copy=got.append, **kwargs)
+    return path, got
+
+
+def test_a_new_experiment_copies_what_is_valid_in_the_bases_data_folder(ui_configs, tmp_path):
+    made = Source(ui_configs, tmp_path)
+    cache = tmp_path / "vectors"
+    (made.data / "embeddings").rename(cache)                  # the base's own vector cache, which the new one drops
+    made.edit(lambda raw: raw["embedding"].update(cache_dir=str(cache)))
+    path, (copied,) = copy_new(ui_configs, made)
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["paths"] == {"data_dir": "data/apart"}
+    assert copied.folder == made.root / "apart"
+    assert [(c.name, c.documents, c.generated, c.kept) for c in copied.collections] == [("papers", 2, 4, 2),
+                                                                                        ("reports", 2, 4, 2)]
+    assert (copied.folder / "embeddings" / "dedup" / "bge_m3" / "papers.npy").exists()
+    record = yaml.safe_load((copied.folder / "parsed" / "papers" / "_settings.yaml").read_text(encoding="utf-8"))
+    assert record["run_id"] == "apart" and record["embedding"]["cache_dir"] is None
+    assert record["paths"]["data_dir"] == "data/apart"
+
+
+def test_a_new_experiment_copies_only_when_asked_and_only_into_a_folder_of_its_own(ui_configs, tmp_path):
+    made = Source(ui_configs, tmp_path)
+    runner.new_experiment(ui_configs.configs_dir, ui_configs.configs_dir / "default.yaml", ui_configs.load(),
+                          "not-asked", True, made.root)
+    _, got = copy_new(ui_configs, made, "shared", own_data=False)
+    assert got == [] and not made.root.exists()
+
+
+def test_a_new_experiments_name_is_refused_before_anything_is_copied(ui_configs, tmp_path, monkeypatch):
+    made = Source(ui_configs, tmp_path)
+    monkeypatch.setattr(reuse, "save_with_copy", lambda *args: pytest.fail("copied"))
+    (ui_configs.runs_dir / "apart").mkdir(parents=True)
+    with pytest.raises(runner.ExperimentError, match="run folder"):
+        copy_new(ui_configs, made)
+    assert not made.root.exists()
+
+
+def test_a_new_experiment_is_not_copied_while_a_stage_writes_the_base(ui_configs, tmp_path):
+    made = Source(ui_configs, tmp_path)
+    with stage_lock(made.cfg, "filter-qa"):
+        with pytest.raises(runner.ExperimentError, match="stage filter-qa of run exp-a is running"):
+            copy_new(ui_configs, made)
+    assert [p.name for p in ui_configs.configs_dir.iterdir()] == ["default.yaml"] and not made.root.exists()
 
 
 @pytest.mark.parametrize("name", ["", "1abc", "_a", "a b", "a/b", "../x", "ä", "a:b", "-a", ".a"])

@@ -19,6 +19,10 @@ drawn for one estimate can never start a run for another; it isn't drawn while t
 Configs with the same run_id share the launch records, so neither Accept nor the paid run is offered when the record
 on which it rests is of a command for another config file than the experiment shown (`runner.config_of`).
 
+"Start a new experiment" can copy what is still valid into the new data folder (`reuse`); what was copied is said at
+the top, on that experiment, and why a save failed under the form, each until another experiment is shown, a stage is
+started or the form is submitted again. The button is off while a save of the session is under way (`saving.py`).
+
 Reads:  everything `runner` reads
 Writes: through `runner` only
 Used by: ui/app.py
@@ -34,7 +38,7 @@ import streamlit as st
 from chunkeval import cli, status
 from chunkeval.core import config, progress
 from chunkeval.core.schema import Config
-from chunkeval.ui import runner, selector
+from chunkeval.ui import reuse, runner, saving, selector
 
 REFRESH_SECONDS = 2
 STATE_COLOR = {"up_to_date": "green", "partial": "orange", "stale": "red", "missing": "gray", "unknown": "violet"}
@@ -49,6 +53,8 @@ NO_RECORD_NOTE = ("No progress record of this process could be read here (it was
                   "file can't be written, or it hasn't got that far; or it can't be read, see the last run), so no "
                   "progress or time left is shown.")
 NEW_DATA_NOTE = "A new data folder starts empty, so every stage runs again from parse."
+OWN_FOLDER_NOTE = ("A new data folder starts empty, so every stage runs again from parse, unless what is still valid "
+                   "is copied into it.")
 
 
 def default_services() -> runner.Services:
@@ -96,6 +102,7 @@ def _live(svc: runner.Services, experiment: runner.Experiment) -> None:
     again = st.button("Check again", key=f"again:{experiment.key}",
                       help="Run `chunkeval status` again: what is up to date, stale or missing")
     result = _status(svc, experiment, act, again)
+    _made(experiment)
     _notices(cfg, result, act, read_only)
     locked = {s: reason for s in runner.stages_shown() if (reason := runner.locked_reason(cfg, s))}
     if locked:
@@ -129,6 +136,14 @@ def _status(svc: runner.Services, experiment: runner.Experiment, act: runner.Act
             kept[experiment.key] = svc.fetch_status(experiment.path)
         runs[experiment.key] = experiment.run_id
     return kept[experiment.key]
+
+
+def _made(experiment: runner.Experiment) -> None:
+    """What "Start a new experiment" wrote and copied, on the new experiment. Forgotten once another is shown."""
+    said = saving.said("run", experiment.key)
+    if said and said["made"] and said["made"]["copied"] is not None:
+        st.success(f"Wrote `{said['made']['file']}`.")
+        saving.draw_copied(said["made"]["copied"])
 
 
 def _notices(cfg: Config, result: runner.StatusResult, act: runner.Activity, read_only: bool) -> None:
@@ -431,6 +446,7 @@ def _start(svc: runner.Services, experiment: runner.Experiment, cfg: Config, sta
     argv = argv or runner.build_argv(stage, experiment.path, options, svc.prefix)
     st.session_state["notice"] = None
     st.session_state["start_error"] = None
+    saving.forget("run")
     try:
         # An empty option is left out, but the confirmed amount 0 is an amount.
         kept = {k: v for k, v in options.items() if v or (k == "confirmed_usd" and v is not None)}
@@ -487,16 +503,27 @@ def _refusal(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
         st.markdown("**Or start a new experiment**")
         name = st.text_input("Name", key=f"name:{key}", help=f"The name {runner.NAME_RULE}")
         own = st.checkbox("A data folder of its own", value=cli.STAGES[stage].data_guard is not None,
-                          key=f"own:{key}", help=NEW_DATA_NOTE)
-        st.caption(NEW_DATA_NOTE)
-        submitted = st.form_submit_button("Start a new experiment")
+                          key=f"own:{key}", help=OWN_FOLDER_NOTE)
+        copy = st.checkbox(reuse.LABEL, value=True, key=f"copy:{key}",
+                           help="Counts only with a data folder of its own: the parsed documents and questions of "
+                                "this experiment's data folder that are still valid are copied into it.")
+        st.caption(OWN_FOLDER_NOTE)
+        waiting = saving.waiting(name, f"save:{key}")
+        submitted = st.form_submit_button("Start a new experiment", key=f"save:{key}", on_click=saving.forget,
+                                          args=("run",), disabled=waiting is not None)
+        if waiting:
+            st.caption(waiting)
     if submitted:
-        try:
+        copied: list[reuse.Copied] = []
+
+        def work() -> dict[str, Any]:
             made = runner.new_experiment(svc.configs_dir, experiment.path, cfg, name, own, svc.data_root,
-                                         svc.default_config)
-        except (runner.ExperimentError, OSError) as e:     # OSError: such as a name too long for a file
-            st.error(str(e))
-            return
-        st.session_state["switch_to"] = runner.experiment_key(made, svc.configs_dir)
-        st.session_state["notice"] = None
-        st.rerun(scope="app")
+                                         svc.default_config, on_copy=copied.append if copy else None)
+            return {"key": runner.experiment_key(made, svc.configs_dir), "file": config.shown_path(made),
+                    "copied": copied[0] if copied else None}
+
+        saving.save("run", name, experiment.key, work, own and copy, stage)
+    said = saving.said("run", experiment.key)
+    if said and said["why"] and said["stage"] == stage:     # kept: this part is redrawn every REFRESH_SECONDS
+        for why in said["why"]:
+            st.error(saving.md(why))
