@@ -1,6 +1,8 @@
 """The Streamlit entry point of `chunkeval ui`: page config, the navigation and, below it in the sidebar, the saves of
 new experiments (`saving.py`) and the system check of every screen. Each screen is a module of its own (`setup_page.py`,
 `run_page.py`, `questions_page.py`, `results_page.py`).
+A label click of the Questions screen that saved nothing is reported on the next draw, so on another screen it is said
+here.
 
 Run by `chunkeval ui` as `python -m streamlit run <this file> -- --config <file>`; not meant to be imported.
 """
@@ -20,4 +22,6 @@ saving.take()           # before the sidebar, which checks against the experimen
 with st.sidebar:
     saving.status()     # a save under way, from whichever screen, and how those before it ended
     system_panel.render(run_page.default_services(), system_panel.default_world())
+if page.title != "Questions":           # a label click sent along with the change of screen saved nothing: say so here
+    questions_page.report_not_saved()
 page.run()

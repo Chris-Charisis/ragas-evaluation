@@ -44,7 +44,8 @@ REFRESH_SECONDS = 2
 STATE_COLOR = {"up_to_date": "green", "partial": "orange", "stale": "red", "missing": "gray", "unknown": "violet"}
 RECORD_COLOR = {"running": "blue", "done": "green", "failed": "red", "stopped": "orange", "refused": "red"}
 READ_ONLY_NOTE = ("This is the finished study and is read-only here: nothing on this screen starts, stops or changes a "
-                  "stage of it, and the UI writes nothing under its folder. To work on something of your own, make a "
+                  "stage of it, and the only thing the UI writes under its folder is the hand labels of the Questions "
+                  "screen (`qa_labels.csv`). To work on something of your own, make a "
                   "new experiment on the Setup screen; see `docs/ui.md`, section \"The finished study is "
                   "read-only\".")
 START_WINDOW = 30           # seconds a process started here may take to write its progress record (it writes it right

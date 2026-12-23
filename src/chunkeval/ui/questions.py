@@ -2,7 +2,8 @@
 experiment, why each was rejected in plain words, the critic's scores, the passage of a question with its evidence
 marked, the filters, and text made safe for Markdown (docs/ui.md, plan item 4.1). `questions_page.py` only draws.
 
-It only reads: nothing here writes a file, creates a folder, takes the lock or starts a stage.
+It only reads: nothing here writes a file, creates a folder, takes the lock or starts a stage. The one thing the screen
+writes, the hand labels, is `labelling.py`'s.
 
 The two question files and raw.jsonl are read with `generation.load_pairs` and kept by path, modification time and
 size, so a rerun doesn't parse them again and a file a stage replaces or appends to is read again. What is kept is
@@ -15,7 +16,7 @@ screen shows what `filter-qa` wrote, which is older after `gen-qa --recreate`. O
 that says why, and its evidence as recorded (`EvidenceSpan.quote`).
 
 What draws a question (`Documents.excerpt`) knows nothing of the filter's decision, which `why_rejected` and
-`critic_scores` give: hand labelling (item 4.2) shows the first without the second.
+`critic_scores` give: hand labelling (`labelling.py`) shows the first without the second.
 
 Imports: `chunkeval.qa.*` and `corpus.parsing` are imported inside the functions, so that starting the UI doesn't pay
 for this screen.
@@ -23,7 +24,7 @@ for this screen.
 Reads:  data/qa/filtered.jsonl, rejected.jsonl, raw.jsonl, filtered.provenance.json and raw.provenance.json,
         data/parsed/<corpus>/<doc_id>.json
 Writes: nothing
-Used by: ui/questions_page.py
+Used by: ui/questions_page.py, ui/labelling.py
 """
 from __future__ import annotations
 
@@ -142,7 +143,7 @@ def question_files(cfg: Config) -> dict[str, QuestionFile]:
     return {side: _read(paths[name]) for side, name in SIDES.items()}
 
 
-def _no_filter_qa(cfg: Config) -> str | None:
+def no_filter_qa(cfg: Config) -> str | None:
     """Why no line may send the user to run `filter-qa` on the Run screen, or None: the screen has no button for a
     read-only run, and locks the stage for an experiment that would write into the finished study's data."""
     if cfg.run_id in runner.READ_ONLY_RUNS:
@@ -154,7 +155,7 @@ def _no_filter_qa(cfg: Config) -> str | None:
 
 def no_questions(cfg: Config, folder: Path) -> str:
     """The line for a data folder with neither file."""
-    advice = _no_filter_qa(cfg) or "Run `filter-qa` on the Run screen."
+    advice = no_filter_qa(cfg) or "Run `filter-qa` on the Run screen."
     return f"No filtered questions in `{config.shown_path(folder)}`. {advice}"
 
 
@@ -457,7 +458,7 @@ class Documents:
 
         self.folder = cfg.paths.data_dir / "parsed"
         self.raw = qa_paths(cfg)["raw"]
-        self.advise = _no_filter_qa(cfg) is None            # whether a line may say to run `filter-qa`
+        self.advise = no_filter_qa(cfg) is None             # whether a line may say to run `filter-qa`
         self._read: dict[tuple[str, str], tuple[CanonicalDoc | None, str | None]] = {}
         self.provenance = config.shown_path(qa_paths(cfg)["provenance"])
         self.hashes: dict[str, str] = {}

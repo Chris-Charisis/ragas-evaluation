@@ -419,11 +419,14 @@ uv run chunkeval filter-qa
 This writes the final question set (`data/qa/filtered.jsonl`), the rejections with their reasons, and a
 blind sample of 50 pairs to label: `runs/<run_id>/filter_qa_labelling.csv`.
 
-1. Open the CSV (LibreOffice, or any editor) and fill in `label`: 1 = good pair, 0 = bad. The
+1. Label the sample on the UI's [Questions screen](ui.md#labelling-the-sample) (`uv run --group ui chunkeval ui`,
+   view "Label the sample"): good or bad per pair, with a note if you like. The labels are saved to
+   `runs/<run_id>/qa_labels.csv`; a `label` typed into the sample's CSV isn't read. The
    [labelling guide](../Labelling%20guide%20Q-A%20pairs%20for%20the%20agricultural%20retrieval%20evaluation.md),
    if it was copied over, explains what counts as good.
-2. Compare the labels with the filter's decisions ([hand labelling](qa.md#q-a-filtering-filter-qa):
-   precision from the kept pairs, a rough recall from the rejected ones).
+2. When all are labelled, the same view compares the labels with the filter's decisions
+   ([hand labelling](qa.md#q-a-filtering-filter-qa): precision from the kept pairs, a rough recall from the
+   rejected ones) and lists where they disagree.
 3. If the critic rejects too many good pairs, lower the threshold to the agreed fallback, then re-run.
    This asks the critic nothing again. The run's `config.yaml` and the question set both recorded the
    old threshold, so the re-run asks for `--accept-config`, which takes both:

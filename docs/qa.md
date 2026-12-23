@@ -101,8 +101,16 @@ Every pair that passes is kept, with no down-sampling (decided 2026-10-11). `fil
 
 **Hand labelling, to calibrate the threshold.** Do it on the final corpus, with a new `run_id`.
 - **The sample:** half of it is kept pairs, half pairs rejected by the checks or the critic (duplicates are good pairs, not a verdict). The rows are shuffled and carry the passage and evidence, but not the filter's decision, so the labels can't be biased by it.
-- **Labelling:** fill in `label` (1 = good pair, 0 = bad). Then join by `id` with `filtered.jsonl` and `rejected.jsonl`. The kept pairs labelled good give the filter's precision; the rejected pairs labelled bad give a rough recall.
-- **The threshold:** if the critic rejects too many good pairs, try `critic_min_score: 3` (agreed fallback). Note that 3 also lets through `groundedness` 3, an answer with one inferred detail. Under the same data dir this replaces `filtered.jsonl`, so `filter-qa` asks for `--accept-config`; to try it on the finished study's questions without replacing them, copy `data/qa` into a data dir of its own ([configs for other experiments](development.md#configs-for-other-experiments)).
+- **Labelling:** on the UI's [Questions screen](ui.md#labelling-the-sample), view "Label the sample": one question at a time with its passage, a note and the buttons Good and Bad. The labels are saved to `runs/<run_id>/qa_labels.csv` (`label`: 1 = good pair, 0 = bad), also for `full_data-v1.0`. A `label` typed into `filter_qa_labelling.csv` itself isn't read.
+- **What counts as good:** the question makes sense on its own and has one clear answer, and the passage fully supports the answer given. These are the critic's criteria ([prompts/qa_critic.md](../prompts/qa_critic.md)):
+  - **groundedness:** everything the answer says is stated in the passage.
+  - **answerability:** the answer gives what the question asks for, all of it.
+  - **needs_both** (two passages): the complete answer needs both.
+  - **standalone:** the question makes sense without the document: nothing in it points at one particular thing it never names, and it doesn't refer to its source.
+  - **specificity:** it names enough of its context to have one clear answer among all the documents.
+  - **usefulness:** someone using the collection would plausibly ask it; it isn't trivia about a document itself.
+- **The result:** once all are labelled, the screen shows how often the critic agrees with the labels and, per outcome, how many of the filter's decisions they agree with. The row "Kept" gives the filter's precision (kept pairs labelled good). The rows of rejected pairs (by the critic, by the checks, the critic's answer couldn't be used) give a rough recall (rejected pairs labelled bad; add them up for all rejections). A row "Removed as a duplicate" appears only when `filter-qa` ran again after the sample was drawn, and is in neither.
+- **The threshold:** if the critic rejects too many good pairs, try `critic_min_score: 3` (agreed fallback). After `filter-qa` ran again, the screen compares the same labels with the new decisions. Note that 3 also lets through `groundedness` 3, an answer with one inferred detail. Under the same data dir this replaces `filtered.jsonl`, so `filter-qa` asks for `--accept-config`; to try it on the finished study's questions without replacing them, copy `data/qa` into a data dir of its own ([configs for other experiments](development.md#configs-for-other-experiments)).
 
 **On the full corpus** (2026-10-20; 1 h 25 min, 2 critic calls per pair that passed the checks):
 - **Kept:** papers 852 of 1,914 pairs (44.5%), reports 904 of 1,796 (50.3%): 1,756 questions, above `ragas.sample_per_corpus` (500) in both corpora.

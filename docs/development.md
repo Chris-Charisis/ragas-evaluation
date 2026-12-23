@@ -17,6 +17,7 @@ src/chunkeval/
 │   ├── setup_page.py   the Setup screen: draws only
 │   ├── run_page.py     the Run screen: draws only
 │   ├── questions.py    what the Questions screen reads of the kept and rejected questions and works out; only reads, never imports streamlit
+│   ├── labelling.py    hand labelling on the Questions screen: the sample matched with the question files, the labels read and saved (runs/<run_id>/qa_labels.csv), the agreement; never imports streamlit
 │   ├── questions_page.py the Questions screen: draws only
 │   ├── results.py      what the Results screen reads from the newest report and works out; only reads, never imports streamlit
 │   ├── results_page.py the Results screen: draws only

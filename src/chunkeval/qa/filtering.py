@@ -452,8 +452,9 @@ def export_for_labelling(kept: list[QAPair], rejected: list[QAPair], docs: dict[
     Why: 50 hand labels give the filter's precision (are kept pairs good?) and a rough recall (are
     rejected pairs really bad?). Half kept, half rejected by the checks or the critic (pairs removed
     as duplicates are good pairs, not a filter verdict), shuffled, with the evidence passage so
-    labelling is quick. The filter's decision is NOT in the file, so it can't bias the labels: fill
-    in `label` (1 = good pair, 0 = bad), then join by id with filtered.jsonl / rejected.jsonl.
+    labelling is quick. The filter's decision is NOT in the file, so it can't bias the labels. Label
+    it on the UI's Questions screen, which reads this file and saves the labels (1 = good pair,
+    0 = bad) to qa_labels.csv next to it: a `label` typed into this file isn't read.
     Never overwrites the file, which may hold labels by then: delete it to draw a new sample.
     """
     if path.exists():

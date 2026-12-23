@@ -22,7 +22,8 @@ A stage started in a terminal and stopped from here is waited for the same way (
 Stop (`stop`) sends SIGINT, only SIGINT, to the pid in the lock's details after a fresh `lock.probe` says that pid
 still holds the lock, for this run. It never signals anything else.
 
-The finished study. A config with its `run_id` is read-only (`READ_ONLY_RUNS`). Another config can still write into
+The finished study. A config with its `run_id` is read-only (`READ_ONLY_RUNS`): the UI writes nothing under its folder
+but the hand labels of the Questions screen (`labelling.py`, qa_labels.csv). Another config can still write into
 its data folder, its vector cache or its Weaviate collections, so those stages are locked for it (`locked_reason`):
 the screen offers no button for them, and `launch` refuses them. `retrieve` writes there too, into the cached
 question vectors, and is locked only when it would replace the study's.
@@ -77,7 +78,8 @@ if TYPE_CHECKING:
 
 # Runs the UI only reads: the finished study. No button of the Run screen starts, stops or changes anything for
 # them, and nothing is written under their folder (not even ui/). Decided by the user, 2026-12-19: `--accept-config`
-# would replace the finished study's config.yaml.
+# would replace the finished study's config.yaml. The one exception, decided by the user, 2026-12-23: hand labelling on
+# the Questions screen writes qa_labels.csv there (ui/labelling.py), a new file that no stage reads or replaces.
 READ_ONLY_RUNS = ("full_data-v1.0",)
 
 # The finished study's data folder. Other experiments may read it, but the stages that write into it are locked in the

@@ -21,7 +21,7 @@ An adapted copy of the skill that ships with Streamlit 1.68, kept in the repo so
 
 **Behaviour**
 - **A screen starts nothing by itself.** Stages start only through `runner.launch`, and the paid `eval` only on the button that shows its price.
-- **`full_data-v1.0` is read-only** (`runner.READ_ONLY_RUNS`): no button, and no text that sends the user to one.
+- **`full_data-v1.0` is read-only** (`runner.READ_ONLY_RUNS`): no button that starts or changes anything of it, and no text that sends the user to one. One exception, decided by the user on 2026-12-23: hand labelling on the Questions screen writes `qa_labels.csv` into its run folder (`ui/labelling.py`), and nothing else.
 - **A problem costs its own section one line that names the file,** never the page, and never a false statement about another file.
 - **Text the project didn't write is escaped** before anything that reads Markdown: [markdown.md](references/markdown.md#escaping-special-characters).
 

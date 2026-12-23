@@ -864,7 +864,7 @@ def test_the_line_of_the_shown_questions(page, total, line):
 
 def test_importing_the_page_loads_no_stage_torch_or_pandas():
     """(`corpus.parsing` is loaded by the Run screen already.)"""
-    code = ("import sys, chunkeval.ui.questions_page; "
+    code = ("import sys, chunkeval.ui.questions_page, chunkeval.ui.labelling; "
             "print([m for m in ('chunkeval.qa.filtering', 'chunkeval.qa.generation', 'torch', 'pandas') "
             "if m in sys.modules])")
     env = {**os.environ, "PYTHONPATH": str(Path(questions.__file__).parents[2])}
@@ -873,6 +873,8 @@ def test_importing_the_page_loads_no_stage_torch_or_pandas():
 
 
 def test_the_wording_of_the_screen_uses_the_report_names():
-    for module in (questions, questions_page):
+    from chunkeval.ui import labelling
+
+    for module in (questions, questions_page, labelling):
         source = Path(module.__file__).read_text(encoding="utf-8").lower()
         assert "recursive" not in source and "character" not in source
