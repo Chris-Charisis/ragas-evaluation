@@ -369,6 +369,24 @@ def test_buttons_stay_off_after_the_lock_is_free_while_the_process_lives(ui_conf
     assert registry.alive() == [] and registry.waiting_for() == {}
 
 
+def test_a_stopping_stage_that_has_emptied_the_lock_but_not_released_it_is_still_stopping(ui_configs):
+    """`stage_lock` empties the file just before it lets go of the lock: a look in between finds a holder without
+    details, which must not read as another stage."""
+    ui_configs.write()
+    cfg = ui_configs.load()
+    cfg.paths.runs_dir.mkdir(parents=True)
+    registry = Registry()
+    registry.mark_stopping(os.getpid(), "answer", "exp-a")          # asked to stop, and not gone yet (us)
+    fd = os.open(cfg.paths.runs_dir / lock.LOCK_NAME, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        act = runner.activity(cfg, registry)
+    finally:
+        os.close(fd)
+    assert (act.held, act.holder, act.stopping, act.stage, act.run_id) == (True, None, True, "answer", "exp-a")
+    assert act.reason == "stopping: waiting for the process to exit"
+
+
 def test_a_stage_stopped_from_here_but_started_elsewhere_is_waited_for_by_its_pid(ui_configs, tmp_path):
     ui_configs.write()
     cfg = ui_configs.load()
@@ -1251,6 +1269,15 @@ def test_a_name_whose_collections_another_data_folder_has_is_refused(ui_configs,
         make(ui_configs, name, True, tmp_path)
     assert not (ui_configs.configs_dir / f"{name}.yaml").exists()
     assert make(ui_configs, name, False, tmp_path).exists()             # it shares the base's folder and collections
+
+
+def test_a_namespace_that_is_not_text_in_another_config_does_not_stop_a_new_experiment(ui_configs, tmp_path):
+    ui_configs.write()
+    ui_configs.write("other", run_id="exp-b")
+    set_data_dir(ui_configs, "other", "data/elsewhere", 2024)
+    with pytest.raises(ValueError):
+        ui_configs.load("other")
+    assert make(ui_configs, "thesis", True, tmp_path).exists()
 
 
 def test_the_collections_of_a_config_that_does_not_load_count_too(ui_configs, tmp_path):

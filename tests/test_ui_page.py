@@ -7,6 +7,7 @@ folder.
 Offline, under tmp_path (`ui_configs`: the configs folder, runs and data are temp dirs). `chunkeval status` and the
 launcher are replaced by fakes, and `os.kill` by a recorder, so no test starts a stage or signals a process.
 """
+import fcntl
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from streamlit.testing.v1 import AppTest
 
 from chunkeval import cli
 from chunkeval.core import config, progress
-from chunkeval.core.lock import stage_lock
+from chunkeval.core.lock import LOCK_NAME, stage_lock
 from chunkeval.ui import labelling, reuse, run_page, runner, saving, system_panel
 from test_ui_labelling import new_subject, sample_of
 from test_ui_reuse import Source
@@ -545,6 +546,25 @@ def test_a_terminal_stage_shows_stopping_until_its_process_has_exited(services, 
     assert any("stopping: waiting for the process to exit" in w.value for w in at.warning)
 
 
+def test_the_moment_a_stopping_stage_empties_the_lock_reads_as_stopping(services, ui_configs):
+    """The lock is held and has no details, just before it is released: not "can't be read", and no word on Stop."""
+    cfg = ui_configs.load()
+    services.registry.mark_stopping(os.getpid(), "answer", cfg.run_id)
+    cfg.paths.runs_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(cfg.paths.runs_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        at = open_page(services)
+    finally:
+        os.close(fd)
+        services.registry._stopping.clear()
+    assert not at.exception, at.exception
+    assert ":orange[stopping…]" in [m.value for m in at.markdown]
+    assert all(b.disabled for b in run_buttons(at))
+    assert any("stopping: waiting for the process to exit" in w.value for w in at.warning)
+    assert not any("no Stop button" in c.value for c in at.caption)
+
+
 def test_a_start_the_busy_rule_refuses_at_launch_time_is_said(services, fakes):
     fakes.fail_start = runner.StageBusy("can't start report: stage answer of run exp-b is running")
     at = open_page(services)
@@ -690,6 +710,13 @@ def test_after_a_current_estimate_the_run_button_carries_the_amount_and_starts_w
                               "options": {"corpora": ["papers"], "pilot": 5, "confirmed_usd": 9.1432}}]
     assert paid[-2:] == ["--confirmed-usd", "9.1432"]
     assert "--dry-run" not in fakes.started[0]["argv"] and "--accept-config" not in fakes.started[0]["argv"]
+
+
+def test_the_amount_is_never_cut_off_in_a_narrow_window(services, ui_configs):
+    """The row's buttons are in a narrow column, where Streamlit cuts a long label off with "…" unless told to wrap."""
+    current_eval(ui_configs)
+    at = open_page(services)
+    assert pay_buttons(at)[0].proto.wrap and at.button(key="estimate:default.yaml:eval").proto.wrap
 
 
 def test_the_run_covers_the_estimate_not_the_options_set_after_it(services, fakes, ui_configs):
@@ -1585,6 +1612,16 @@ CACHE_OF_ITS_OWN = ("give the experiment a vector cache of its own (`embedding.c
 
 def test_on_the_studys_data_the_note_says_that_the_open_stages_work_on_it(services, ui_configs, study):
     assert locked_note(services, ui_configs, study) == STUDY_DATA_WAY
+
+
+def test_on_the_studys_data_with_other_collections_the_note_says_that_retrieve_needs_them(services, ui_configs,
+                                                                                          study):
+    """`index` is locked there, so the collections its namespace names can't be made from here."""
+    way = locked_note(services, ui_configs, study, namespace="mine")
+    assert way == (f"{STUDY_DATA_WAY} But `retrieve` looks for collections of this experiment's own "
+                   "(`weaviate.namespace`), which `index` can't make here; without that setting it uses the study's.")
+    locked = locked_note(services, ui_configs, study, namespace="mine", record=OTHER_SETTINGS)
+    assert locked == f"{STUDY_DATA_WAY} To unlock `retrieve`, {CACHE_OF_ITS_OWN}"
 
 
 def test_on_the_studys_data_a_locked_retrieve_needs_a_vector_cache_of_its_own(services, ui_configs, study):

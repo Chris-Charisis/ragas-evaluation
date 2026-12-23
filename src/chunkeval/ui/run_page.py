@@ -5,7 +5,8 @@ and what it warns of before `eval` in `labelling.py`.
 Two rhythms. The page itself reruns on a click that is not inside the live part, such as the experiment selector.
 The live part is a fragment that reruns every REFRESH_SECONDS: it reads the progress records and the lock, which are
 cheap, and for `eval`'s warning the experiment's prompt files (not for a read-only run); for a new subject also its
-sample, its labels and the state of the question files, which are parsed again only after they changed.
+sample, its labels and the state of the question files, which are parsed again only after they changed (one that
+can't be read, every time).
 `chunkeval status` is not cheap: it is a subprocess of about 7 s on the finished study, run when an experiment is first
 shown, after a stage ends (one started here or one that was seen running) and on "Check again"; its result is kept per
 experiment in the session.
@@ -114,7 +115,7 @@ def _live(svc: runner.Services, experiment: runner.Experiment) -> None:
     _notices(cfg, result, act, read_only)
     locked = {s: reason for s in runner.stages_shown() if (reason := runner.locked_reason(cfg, s))}
     if locked:
-        st.warning(_locked_note(locked))
+        st.warning(_locked_note(locked, cfg))
 
     now = datetime.now()
     report = result.report
@@ -175,21 +176,21 @@ def _notices(cfg: Config, result: runner.StatusResult, act: runner.Activity, rea
         st.warning(st.session_state["notice"])
     if act.reason and not read_only:
         st.warning(f"The start buttons are off: {act.reason}.")
-        if act.held and act.holder is None:
+        if act.held and act.holder is None and not act.stopping:
             st.caption("There is no Stop button, since the lock doesn't say which process to stop.")
 
 
-def _locked_note(locked: dict[str, str]) -> str:
+def _locked_note(locked: dict[str, str], cfg: Config) -> str:
     """Which stages are locked and why (one line for each reason), and what to do about each."""
     reasons: dict[str, list[str]] = {}
     for stage, reason in locked.items():
         reasons.setdefault(reason, []).append(stage)
     lines = "\n".join(f"- **{', '.join(stages)}**: {reason}." for reason, stages in reasons.items())
     return ("Locked here, so that the finished study's data can't be replaced:\n\n" + lines + "\n\n"
-            + " ".join(_ways_on(locked)))
+            + " ".join(_ways_on(locked, cfg)))
 
 
-def _ways_on(locked: dict[str, str]) -> list[str]:
+def _ways_on(locked: dict[str, str], cfg: Config) -> list[str]:
     """What to do about the reasons shown, one sentence or two for each kind. Only an experiment on the study's data
     folder has its open stages work on the study's data; the others have a folder of their own already, and a setting
     is what is in the way."""
@@ -202,6 +203,9 @@ def _ways_on(locked: dict[str, str]) -> list[str]:
     if stages(lambda r: r == runner.IN_STUDY_DATA):
         ways.append("The stages with a Run button work on the study's data as it is. To build other data, make an "
                     "experiment with a data folder of its own on the Setup screen.")
+        if cfg.weaviate.namespace and "retrieve" not in locked:
+            ways.append("But `retrieve` looks for collections of this experiment's own (`weaviate.namespace`), which "
+                        "`index` can't make here; without that setting it uses the study's.")
     if names := stages(lambda r: r in (runner.IN_STUDY_VECTORS, runner.REPLACES_QUERIES)):
         ways.append(f"To unlock {names}, give the experiment a vector cache of its own (`embedding.cache_dir`); a new "
                     "experiment with a data folder of its own has one.")
@@ -447,7 +451,8 @@ def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
         return
     off = act.reason is not None
     if stage == "eval":
-        if st.button("Estimate cost", key=f"estimate:{key}", disabled=off,
+        # wrap: in this narrow column a long label is cut off with "…" otherwise, and the amount has to be readable.
+        if st.button("Estimate cost", key=f"estimate:{key}", disabled=off, wrap=True,
                      help="Run `eval --dry-run` with these options: estimates the judge's cost, asks and pays nothing. "
                           "The run button appears after it, with the amount"):
             _start(svc, experiment, cfg, stage, {"corpora": options.get("corpora"), "pilot": options.get("pilot"),
@@ -457,7 +462,7 @@ def _buttons(svc: runner.Services, experiment: runner.Experiment, cfg: Config, s
         if (check is not None and check.current and check.estimate["over_cap"] is not True
                 and not check.nothing_to_evaluate):
             written = check.estimate["written"]
-            if st.button(runner.run_label(check.estimate), key=f"pay:{key}:{written}",
+            if st.button(runner.run_label(check.estimate), key=f"pay:{key}:{written}", wrap=True,
                          help="Runs eval with exactly the corpora and pilot that were estimated. Clicking this is the "
                               "confirmation"):
                 _start(svc, experiment, cfg, stage, check.options or {}, check.argv, estimate_written=written)

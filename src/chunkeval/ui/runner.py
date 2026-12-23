@@ -313,8 +313,8 @@ def _claims_of(path: Path) -> _Claims | None:
             raw = config.read_config(path.resolve())
             data_dir = REPO_ROOT / raw["paths"]["data_dir"]
             namespace = (raw.get("weaviate") or {}).get("namespace")
-            if namespace is None:
-                namespace = workspace_namespace(data_dir)
+            # As text: `namespace: 2024` is a number, which is why that config doesn't validate.
+            namespace = workspace_namespace(data_dir) if namespace is None else str(namespace)
         except Exception:
             return None
         folders, names = [data_dir], set()
@@ -533,7 +533,10 @@ def activity(cfg: Config, registry: Registry) -> Activity:
         return Activity(True, None, f"the lock can't be read ({type(e).__name__}: {e})", False)
     waiting = registry.waiting_for()
     live = registry.alive()
+    stopping = "stopping: waiting for the process to exit"
     if held:
+        if holder is None and waiting:      # a stage empties the lock file just before it releases the lock
+            return Activity(True, None, stopping, True, *next(iter(waiting.values())))
         if holder is None:
             return Activity(True, None, "a stage is running (its details can't be read from the lock file)", False)
         what = f"stage {holder['stage']} of run {holder['run_id']}"
@@ -542,8 +545,7 @@ def activity(cfg: Config, registry: Registry) -> Activity:
                             holder["stage"], holder["run_id"])
         return Activity(True, holder, f"{what} is running", False, holder["stage"], holder["run_id"])
     if waiting:
-        stage, run_id = next(iter(waiting.values()))
-        return Activity(False, None, "stopping: waiting for the process to exit", True, stage, run_id)
+        return Activity(False, None, stopping, True, *next(iter(waiting.values())))
     if live:
         item = live[0]
         return Activity(False, None, f"stage {item.stage} of run {item.run_id} is running (started here, the process "

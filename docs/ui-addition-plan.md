@@ -1,6 +1,6 @@
 # Plan: a local UI for the pipeline
 
-**Status:** agreed on 2026-12-10. Built so far: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)), 2.2 (the paid evaluation, [ui.md](ui.md#evaluating-eval)), 2.3 (the system check, [ui.md](ui.md#system-check)), 2.4 (the Results screen, [ui.md](ui.md#the-results-screen)), 3.1 (the Setup screen, [ui.md](ui.md#the-setup-screen)), 3.2 (a data folder of its own, with what is still valid copied into it, [ui.md](ui.md#what-a-new-data-folder-takes-over)), 3.3 (the subject, [ui.md](ui.md#the-subject)), 4.1 (browsing the questions, [ui.md](ui.md#the-questions-screen)), 4.2 (hand labelling, [ui.md](ui.md#labelling-the-sample)), 4.3 (the warning before Evaluate for a new subject, [ui.md](ui.md#evaluating-eval)).
+**Status:** agreed on 2026-12-10. Every item is built; what is still to check is [at the end](#still-to-do). Built: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1 (the Run screen, [ui.md](ui.md)), 2.2 (the paid evaluation, [ui.md](ui.md#evaluating-eval)), 2.3 (the system check, [ui.md](ui.md#system-check)), 2.4 (the Results screen, [ui.md](ui.md#the-results-screen)), 3.1 (the Setup screen, [ui.md](ui.md#the-setup-screen)), 3.2 (a data folder of its own, with what is still valid copied into it, [ui.md](ui.md#what-a-new-data-folder-takes-over)), 3.3 (the subject, [ui.md](ui.md#the-subject)), 4.1 (browsing the questions, [ui.md](ui.md#the-questions-screen)), 4.2 (hand labelling, [ui.md](ui.md#labelling-the-sample)), 4.3 (the warning before Evaluate for a new subject, [ui.md](ui.md#evaluating-eval)).
 
 Running the pipeline today means knowing 11 commands, their order, the YAML config, and the folder each result lands in. The UI is a web page on this computer for setting up an experiment, running its stages and reading its results.
 
@@ -152,3 +152,15 @@ A new package, `src/chunkeval/ui/`, with its own dependency group, `ui`. Started
 6. **Any subject:** a few PDFs on another subject through `filter-qa`, then read the questions it keeps.
 
 No paid call in any of this without asking first.
+
+## Still to do
+
+Items 2.4 to 4.3 were built on a computer without the study's data and without the 16 GB GPU, on made-up data only. On the one that has them, in this order:
+
+1. **The finished study is untouched:** compare it with the backup, before anything else. The commands are in step 2 of [the build-item skill](../.claude/skills/build-item/SKILL.md) and end with `unchanged`.
+2. **The offline tests:** 11 of them were skipped for lack of data. Measure the time too: the ones in `README.md`, `CLAUDE.md`, [rerun.md](rerun.md) and [testing.md](testing.md) are out of date.
+3. **Label the 50 questions** of `full_data-v1.0` ([how](ui.md#labelling-the-sample)), before browsing any question, since Browse shows the filter's decisions. The critic's threshold waits for these labels ([qa.md](qa.md#q-a-filtering-filter-qa)).
+4. **Each screen on the real study:** Run has no buttons for it; for another experiment that shares `data/`, only the stages that would write into it are locked; Questions shows every question with its passage; Results shows its report.
+5. **A copy of the real data:** on the Setup screen, make an experiment with a data folder of its own from the study. Its documents and generated questions are copied, its kept questions are not ([why](ui.md#what-a-new-data-folder-takes-over)).
+6. **End to end and another subject:** checks 4 and 6 above. The prompt templates were never tried with a model.
+7. **Merge `UI-dev` into `main`.** Then remove this section.
